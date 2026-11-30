@@ -6,7 +6,7 @@ description = "Schlanker Open-Source Screen-Recorder in Rust mit HEVC/H.265 & AV
 license = "MIT"
 
 [dependencies]
-eframe = "0.31.1"
+eframe = { version = "0.31.1", features = ["wgpu"] }
 xcap = "0.9"
 chrono = "0.4"
 rfd = "0.15"

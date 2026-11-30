@@ -335,7 +335,7 @@ impl ScreencraftApp {
                     Frame::default()
                         .fill(Color32::from_rgb(38, 44, 54))
                         .corner_radius(CornerRadius::same(3))
-                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                         .inner_margin(Margin::symmetric(6, 2))
                         .show(ui, |ui| {
                             ui.label(
@@ -387,7 +387,7 @@ impl ScreencraftApp {
             .frame(
                 Frame::default()
                     .fill(BG_TOOLBAR)
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                     .inner_margin(Margin::symmetric(10, 8)),
             )
             .show(ctx, |ui| {
@@ -492,7 +492,7 @@ impl ScreencraftApp {
                         ui.painter().circle_stroke(
                             center,
                             25.0,
-                            Stroke::new(2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 65)),
+                            Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 65)),
                         );
                         if is_recording {
                             let sq = egui::Rect::from_center_size(center, Vec2::splat(16.0));
@@ -552,7 +552,7 @@ impl ScreencraftApp {
             .frame(
                 Frame::default()
                     .fill(Color32::from_rgb(35, 40, 48))
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                     .inner_margin(Margin::symmetric(10, 5)),
             )
             .show(ctx, |ui| {
@@ -604,7 +604,7 @@ impl ScreencraftApp {
             .frame(
                 Frame::default()
                     .fill(BG_HEADER)
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                     .inner_margin(Margin::symmetric(12, 6)),
             )
             .show(ctx, |ui| {
@@ -627,7 +627,7 @@ impl ScreencraftApp {
             .frame(
                 Frame::default()
                     .fill(BG_SIDEBAR)
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                     .inner_margin(Margin::symmetric(8, 12)),
             )
             .show(ctx, |ui| {
@@ -669,7 +669,7 @@ impl ScreencraftApp {
                             .color(TEXT_PRIMARY),
                     )
                     .fill(Color32::from_rgb(32, 36, 44))
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                     .min_size(Vec2::new(158.0, 32.0))
                     .corner_radius(CornerRadius::same(4));
 
@@ -716,7 +716,7 @@ impl ScreencraftApp {
         // Pfadzeile wie bei Bandicam
         Frame::default()
             .fill(BG_CARD)
-            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
             .corner_radius(CornerRadius::same(3))
             .inner_margin(Margin::symmetric(8, 5))
             .show(ui, |ui| {
@@ -762,7 +762,7 @@ impl ScreencraftApp {
 
         Frame::default()
             .fill(BG_CARD)
-            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
             .corner_radius(CornerRadius::same(6))
             .inner_margin(Margin::same(16))
             .show(ui, |ui| {
@@ -872,7 +872,7 @@ impl ScreencraftApp {
 
         Frame::default()
             .fill(Color32::from_rgb(26, 30, 36))
-            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
             .corner_radius(CornerRadius::same(3))
             .inner_margin(Margin::same(4))
             .show(ui, |ui| {
@@ -1017,7 +1017,7 @@ impl ScreencraftApp {
 
         Frame::default()
             .fill(BG_CARD)
-            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
             .corner_radius(CornerRadius::same(6))
             .inner_margin(Margin::same(14))
             .show(ui, |ui| {
@@ -1044,7 +1044,7 @@ impl ScreencraftApp {
         ui.add_space(10.0);
         Frame::default()
             .fill(BG_CARD)
-            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
             .corner_radius(CornerRadius::same(6))
             .inner_margin(Margin::same(14))
             .show(ui, |ui| {
@@ -1078,7 +1078,7 @@ impl ScreencraftApp {
         ui.add_enabled_ui(!locked, |ui| {
             Frame::default()
                 .fill(BG_CARD)
-                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::same(14))
                 .show(ui, |ui| {
@@ -1100,7 +1100,7 @@ impl ScreencraftApp {
 
             Frame::default()
                 .fill(BG_CARD)
-                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::same(14))
                 .show(ui, |ui| {
@@ -1141,7 +1141,7 @@ impl ScreencraftApp {
 
         Frame::default()
             .fill(BG_CARD)
-            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
             .corner_radius(CornerRadius::same(6))
             .inner_margin(Margin::same(14))
             .show(ui, |ui| {
@@ -1164,7 +1164,7 @@ impl ScreencraftApp {
 
         Frame::default()
             .fill(BG_CARD)
-            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
             .corner_radius(CornerRadius::same(6))
             .inner_margin(Margin::same(16))
             .show(ui, |ui| {
@@ -1322,9 +1322,9 @@ fn apply_dark_theme(ctx: &egui::Context) {
     visuals.window_fill = BG_CARD;
     visuals.extreme_bg_color = Color32::from_rgb(22, 25, 30);
     visuals.widgets.noninteractive.bg_fill = BG_CARD;
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
     visuals.widgets.inactive.bg_fill = Color32::from_rgb(52, 59, 70);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
     visuals.widgets.hovered.bg_fill = BG_HOVER;
     visuals.widgets.active.bg_fill = ACCENT_BLUE;
     visuals.selection.bg_fill = ACCENT_BLUE_DARK;
@@ -1363,6 +1363,7 @@ fn display_name(path: &Path) -> &str {
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([720.0, 560.0])
             .with_min_inner_size([640.0, 480.0])

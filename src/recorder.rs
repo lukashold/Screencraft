@@ -182,6 +182,18 @@ pub fn ffmpeg_available() -> bool {
     cmd.status().map(|s| s.success()).unwrap_or(false)
 }
 
+fn ffmpeg_has_encoder(encoder: &str) -> bool {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-hide_banner", "-encoders"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    hide_console_window(&mut cmd);
+    let Ok(output) = cmd.output() else {
+        return false;
+    };
+    String::from_utf8_lossy(&output.stdout).contains(encoder)
+}
+
 fn hide_console_window(cmd: &mut Command) {
     #[cfg(target_os = "windows")]
     {
@@ -299,16 +311,31 @@ pub fn start_recording(config: RecordConfig) -> Result<RecordingSession, String>
             }
             VideoCodec::Av1Cpu => {
                 let av1_crf = (config.crf + 4).min(50).to_string();
-                cmd.args([
-                    "-c:v",
-                    "libsvtav1",
-                    "-crf",
-                    &av1_crf,
-                    "-preset",
-                    "8",
-                    "-pix_fmt",
-                    "yuv420p",
-                ]);
+                if ffmpeg_has_encoder("libsvtav1") {
+                    cmd.args([
+                        "-c:v",
+                        "libsvtav1",
+                        "-crf",
+                        &av1_crf,
+                        "-preset",
+                        "8",
+                        "-pix_fmt",
+                        "yuv420p",
+                    ]);
+                } else {
+                    cmd.args([
+                        "-c:v",
+                        "libaom-av1",
+                        "-crf",
+                        &av1_crf,
+                        "-cpu-used",
+                        "8",
+                        "-row-mt",
+                        "1",
+                        "-pix_fmt",
+                        "yuv420p",
+                    ]);
+                }
             }
             VideoCodec::H264Cpu => {
                 cmd.args([
@@ -439,5 +466,52 @@ pub fn lossless_trim_video(input: &Path, start_sec: f64, end_sec: f64) -> Result
         Ok(out_path)
     } else {
         Err("Verlustfreier Schnitt fehlgeschlagen.".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitors_and_ffmpeg_work() {
+        let monitors = detect_monitors();
+        assert!(!monitors.is_empty());
+        assert!(ffmpeg_available());
+    }
+
+    #[test]
+    fn lossless_trim_rejects_invalid_range() {
+        let err = lossless_trim_video(Path::new("dummy.mp4"), 10.0, 5.0).unwrap_err();
+        assert!(err.contains("Endzeit"));
+    }
+
+    #[test]
+    #[ignore = "Erfordert eine interaktive Desktop-Session (nicht headless/CI-tauglich)"]
+    fn screenshot_and_hevc_recording_work() {
+        let tmp = std::env::temp_dir().join("screencraft_smoke_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let shot = take_screenshot(0, &tmp, ShotFormat::WebP).expect("screenshot failed");
+        assert!(shot.exists());
+        assert!(std::fs::metadata(&shot).unwrap().len() > 0);
+
+        let session = start_recording(RecordConfig {
+            monitor_index: 0,
+            output_dir: tmp.clone(),
+            fps: 15,
+            crf: 26,
+            codec: VideoCodec::HevcCpu,
+        })
+        .expect("recording start failed");
+
+        thread::sleep(Duration::from_millis(1200));
+        let video = session.stop().expect("recording stop failed");
+        assert!(video.exists());
+        let size = std::fs::metadata(&video).unwrap().len();
+        assert!(size > 0);
+        println!("Smoke test: shot={}B, video={}B", std::fs::metadata(&shot).unwrap().len(), size);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
