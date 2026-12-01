@@ -3,33 +3,36 @@
 mod recorder;
 
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, RichText,
+    self, Align, Align2, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, RichText,
     ScrollArea, Sense, Stroke, Vec2,
 };
 use recorder::{
-    detect_monitors, ffmpeg_available, lossless_trim_video, start_recording, take_screenshot,
-    MonitorInfo, RecordConfig, RecordingSession, ShotFormat, VideoCodec,
+    detect_dshow_devices, detect_monitors, ffmpeg_available, lossless_trim_video,
+    start_audio_recording, start_recording, take_screenshot_area, CaptureMode, DshowDevices,
+    MonitorInfo, RecordConfig, RecordingSession, RegionRect, ShotFormat, VideoCodec,
 };
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 // Bandicam-inspiriertes Farbschema
-const BG_WINDOW: Color32 = Color32::from_rgb(30, 34, 40);
-const BG_HEADER: Color32 = Color32::from_rgb(24, 28, 34);
-const BG_TOOLBAR: Color32 = Color32::from_rgb(41, 47, 56);
-const BG_SIDEBAR: Color32 = Color32::from_rgb(44, 50, 60);
-const BG_PANEL: Color32 = Color32::from_rgb(33, 37, 44);
-const BG_CARD: Color32 = Color32::from_rgb(40, 46, 55);
-const BG_HOVER: Color32 = Color32::from_rgb(54, 62, 74);
-const ACCENT_BLUE: Color32 = Color32::from_rgb(56, 128, 224);
-const ACCENT_BLUE_DARK: Color32 = Color32::from_rgb(38, 92, 168);
-const REC_RED: Color32 = Color32::from_rgb(220, 45, 40);
-const REC_RED_ACTIVE: Color32 = Color32::from_rgb(185, 32, 28);
-const PAUSE_AMBER: Color32 = Color32::from_rgb(230, 155, 35);
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(235, 240, 246);
-const TEXT_MUTED: Color32 = Color32::from_rgb(154, 164, 178);
+const BG_WINDOW: Color32 = Color32::from_rgb(29, 33, 40);
+const BG_HEADER: Color32 = Color32::from_rgb(33, 38, 46);
+const BG_TOOLBAR: Color32 = Color32::from_rgb(47, 54, 64);
+const BG_STRIP: Color32 = Color32::from_rgb(38, 44, 53);
+const BG_SIDEBAR: Color32 = Color32::from_rgb(43, 49, 58);
+const BG_PANEL: Color32 = Color32::from_rgb(28, 32, 38);
+const BG_CARD: Color32 = Color32::from_rgb(38, 44, 53);
+const BG_TILE: Color32 = Color32::from_rgb(56, 65, 78);
+const BG_HOVER: Color32 = Color32::from_rgb(58, 68, 82);
+const ACCENT_BLUE: Color32 = Color32::from_rgb(53, 122, 232);
+const ACCENT_BLUE_DARK: Color32 = Color32::from_rgb(40, 96, 182);
+const REC_RED: Color32 = Color32::from_rgb(228, 38, 36);
+const REC_RED_ACTIVE: Color32 = Color32::from_rgb(184, 28, 28);
+const PAUSE_AMBER: Color32 = Color32::from_rgb(235, 160, 40);
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(236, 240, 246);
+const TEXT_MUTED: Color32 = Color32::from_rgb(152, 162, 176);
 const BORDER_SUBTLE: Color32 = Color32::from_rgb(60, 68, 80);
-const STATUS_OK: Color32 = Color32::from_rgb(92, 204, 122);
+const STATUS_OK: Color32 = Color32::from_rgb(86, 204, 120);
 const STATUS_ERR: Color32 = Color32::from_rgb(242, 102, 102);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -47,6 +50,31 @@ enum StartTab {
     Videos,
     Bilder,
     Audios,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SortOrder {
+    Datum,
+    Name,
+    Groesse,
+}
+
+impl SortOrder {
+    fn next(self) -> Self {
+        match self {
+            Self::Datum => Self::Name,
+            Self::Name => Self::Groesse,
+            Self::Groesse => Self::Datum,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Datum => "sortiert nach Datum",
+            Self::Name => "sortiert nach Name",
+            Self::Groesse => "sortiert nach Größe",
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -72,14 +100,34 @@ struct TrimModalState {
 struct ScreencraftApp {
     page: SidebarPage,
     start_tab: StartTab,
+    sort_order: SortOrder,
+    toolbar_collapsed: bool,
+
     monitors: Vec<MonitorInfo>,
     selected_monitor: usize,
+    dshow: DshowDevices,
+    selected_audio: Option<usize>,
+    selected_video: Option<usize>,
+    mic_enabled: bool,
+    system_audio_enabled: bool,
+    text_overlay_enabled: bool,
+    overlay_text: String,
+    show_overlay_popup: bool,
+    show_region_modal: bool,
+    show_timer_modal: bool,
+
+    capture_mode: CaptureMode,
+    region: RegionRect,
     output_dir: PathBuf,
     fps: u32,
     crf: u32,
     codec: VideoCodec,
     shot_format: ShotFormat,
     ffmpeg_ok: bool,
+
+    auto_stop_enabled: bool,
+    auto_stop_seconds: u64,
+
     session: Option<RecordingSession>,
     entries: Vec<MediaEntry>,
     selected_entry: Option<usize>,
@@ -97,10 +145,38 @@ impl ScreencraftApp {
         let _ = std::fs::create_dir_all(&default_dir);
 
         let monitors = detect_monitors();
+        let dshow = detect_dshow_devices();
         let ffmpeg_ok = ffmpeg_available();
+
+        let default_region = monitors
+            .first()
+            .map(|m| RegionRect {
+                x: 0,
+                y: 0,
+                width: (m.width / 2).max(640).min(m.width),
+                height: (m.height / 2).max(360).min(m.height),
+            })
+            .unwrap_or(RegionRect {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+            });
+
+        let selected_audio = if dshow.audio_devices.is_empty() {
+            None
+        } else {
+            Some(0)
+        };
+        let selected_video = if dshow.video_devices.is_empty() {
+            None
+        } else {
+            Some(0)
+        };
+
         let status = if ffmpeg_ok {
             StatusMessage {
-                text: "Bereit für kompakte Aufnahmen mit H.265 / HEVC & AV1.".into(),
+                text: "Wie Sie Bildschirm, Webcam, Mikrofon und Spiele kompakt aufnehmen".into(),
                 is_error: false,
             }
         } else {
@@ -113,14 +189,30 @@ impl ScreencraftApp {
         let mut app = Self {
             page: SidebarPage::Start,
             start_tab: StartTab::Videos,
+            sort_order: SortOrder::Datum,
+            toolbar_collapsed: false,
             monitors,
             selected_monitor: 0,
+            dshow,
+            selected_audio,
+            selected_video,
+            mic_enabled: false,
+            system_audio_enabled: false,
+            text_overlay_enabled: false,
+            overlay_text: "Screencraft".into(),
+            show_overlay_popup: false,
+            show_region_modal: false,
+            show_timer_modal: false,
+            capture_mode: CaptureMode::ScreenFullscreen,
+            region: default_region,
             output_dir: default_dir,
             fps: 30,
             crf: 26,
             codec: VideoCodec::HevcCpu,
             shot_format: ShotFormat::WebP,
             ffmpeg_ok,
+            auto_stop_enabled: false,
+            auto_stop_seconds: 300,
             session: None,
             entries: Vec::new(),
             selected_entry: None,
@@ -143,12 +235,49 @@ impl ScreencraftApp {
         };
     }
 
-    fn refresh_monitors(&mut self) {
+    fn refresh_devices(&mut self) {
         self.monitors = detect_monitors();
         if self.selected_monitor >= self.monitors.len() {
             self.selected_monitor = 0;
         }
+        self.dshow = detect_dshow_devices();
+        if self.selected_audio.is_some_and(|i| i >= self.dshow.audio_devices.len()) {
+            self.selected_audio = self.dshow.audio_devices.first().map(|_| 0);
+        }
+        if self.selected_video.is_some_and(|i| i >= self.dshow.video_devices.len()) {
+            self.selected_video = self.dshow.video_devices.first().map(|_| 0);
+        }
         self.ffmpeg_ok = ffmpeg_available();
+    }
+
+    fn active_audio_device(&self) -> Option<String> {
+        if self.mic_enabled {
+            return self
+                .selected_audio
+                .and_then(|i| self.dshow.audio_devices.get(i))
+                .cloned();
+        }
+        if self.system_audio_enabled {
+            return self
+                .dshow
+                .audio_devices
+                .iter()
+                .find(|name| {
+                    let lower = name.to_ascii_lowercase();
+                    lower.contains("stereo")
+                        || lower.contains("mix")
+                        || lower.contains("loopback")
+                        || lower.contains("wave")
+                })
+                .cloned();
+        }
+        None
+    }
+
+    fn active_video_device(&self) -> Option<String> {
+        self.selected_video
+            .and_then(|i| self.dshow.video_devices.get(i))
+            .cloned()
     }
 
     fn refresh_entries(&mut self) {
@@ -199,7 +328,13 @@ impl ScreencraftApp {
                 });
             }
         }
-        list.sort_by(|a, b| b.modified.cmp(&a.modified));
+
+        match self.sort_order {
+            SortOrder::Datum => list.sort_by(|a, b| b.modified.cmp(&a.modified)),
+            SortOrder::Name => list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+            SortOrder::Groesse => list.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes)),
+        }
+
         self.entries = list;
         if let Some(sel) = self.selected_entry {
             if sel >= self.entries.len() {
@@ -212,16 +347,23 @@ impl ScreencraftApp {
         if let Some(session) = self.session.take() {
             match session.stop() {
                 Ok(path) => {
-                    self.start_tab = StartTab::Videos;
+                    let is_audio = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("m4a"));
+                    self.start_tab = if is_audio {
+                        StartTab::Audios
+                    } else {
+                        StartTab::Videos
+                    };
                     self.refresh_entries();
                     if let Some(idx) = self.entries.iter().position(|e| e.path == path) {
                         self.selected_entry = Some(idx);
                     }
-                    let name = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("Video");
-                    self.set_status(format!("Aufnahme gespeichert: {name}"), false);
+                    self.set_status(
+                        format!("Aufnahme gespeichert: {}", display_name(&path)),
+                        false,
+                    );
                 }
                 Err(err) => {
                     self.set_status(err, true);
@@ -230,19 +372,37 @@ impl ScreencraftApp {
             return;
         }
 
+        let effective_mode = match self.capture_mode {
+            CaptureMode::ScreenRegion(_) => CaptureMode::ScreenRegion(self.region),
+            other => other,
+        };
+
         let config = RecordConfig {
             monitor_index: self.selected_monitor,
             output_dir: self.output_dir.clone(),
             fps: self.fps,
             crf: self.crf,
             codec: self.codec,
+            capture_mode: effective_mode,
+            audio_device: self.active_audio_device(),
+            video_device: self.active_video_device(),
+            overlay_text: if self.text_overlay_enabled {
+                Some(self.overlay_text.clone())
+            } else {
+                None
+            },
         };
 
         match start_recording(config) {
             Ok(session) => {
+                let audio_note = if self.active_audio_device().is_some() {
+                    " + Audio"
+                } else {
+                    ""
+                };
                 self.set_status(
                     format!(
-                        "Aufnahme läuft ({}, {} FPS, CRF {})...",
+                        "Aufnahme läuft ({}{audio_note}, {} FPS, CRF {})...",
                         self.codec.short_label(),
                         self.fps,
                         self.crf
@@ -257,19 +417,45 @@ impl ScreencraftApp {
         }
     }
 
+    fn toggle_audio_only_recording(&mut self) {
+        if self.session.is_some() {
+            self.toggle_recording();
+            return;
+        }
+        let Some(dev) = self
+            .selected_audio
+            .and_then(|i| self.dshow.audio_devices.get(i))
+            .cloned()
+        else {
+            self.set_status("Kein Mikrofon-/Audiogerät für reine Audioaufnahme gefunden.", true);
+            return;
+        };
+
+        match start_audio_recording(&self.output_dir, &dev) {
+            Ok(session) => {
+                self.session = Some(session);
+                self.set_status(format!("Audio-Aufnahme läuft ({dev})..."), false);
+            }
+            Err(err) => self.set_status(err, true),
+        }
+    }
+
     fn capture_screenshot(&mut self) {
-        match take_screenshot(self.selected_monitor, &self.output_dir, self.shot_format) {
+        let region = match self.capture_mode {
+            CaptureMode::ScreenRegion(_) => Some(self.region),
+            _ => None,
+        };
+        match take_screenshot_area(self.selected_monitor, &self.output_dir, self.shot_format, region) {
             Ok(path) => {
                 self.start_tab = StartTab::Bilder;
                 self.refresh_entries();
                 if let Some(idx) = self.entries.iter().position(|e| e.path == path) {
                     self.selected_entry = Some(idx);
                 }
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("Screenshot");
-                self.set_status(format!("Screenshot gespeichert: {name}"), false);
+                self.set_status(
+                    format!("Screenshot gespeichert: {}", display_name(&path)),
+                    false,
+                );
             }
             Err(err) => self.set_status(err, true),
         }
@@ -309,6 +495,28 @@ impl ScreencraftApp {
         self.trim_modal.open = true;
     }
 
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        let (f12, f11, f9) = ctx.input(|i| {
+            (
+                i.key_pressed(Key::F12),
+                i.key_pressed(Key::F11),
+                i.key_pressed(Key::F9),
+            )
+        });
+        if f12 {
+            self.toggle_recording();
+        } else if f11 {
+            self.capture_screenshot();
+        } else if f9 {
+            if let Some(session) = self.session.as_mut() {
+                session.toggle_pause();
+            }
+        }
+    }
+
     fn render_header_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("header_bar")
             .frame(
@@ -329,45 +537,66 @@ impl ScreencraftApp {
                         RichText::new("CRAFT")
                             .size(16.0)
                             .strong()
-                            .color(ACCENT_BLUE),
+                            .color(REC_RED),
                     );
                     ui.add_space(6.0);
                     Frame::default()
-                        .fill(Color32::from_rgb(38, 44, 54))
-                        .corner_radius(CornerRadius::same(3))
+                        .fill(Color32::from_rgb(28, 32, 38))
+                        .corner_radius(CornerRadius::same(2))
                         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                         .inner_margin(Margin::symmetric(6, 2))
                         .show(ui, |ui| {
                             ui.label(
-                                RichText::new("RUST • OPEN SOURCE")
-                                    .size(10.0)
+                                RichText::new("PERSONAL")
+                                    .size(9.5)
+                                    .strong()
                                     .color(TEXT_MUTED),
                             );
                         });
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
-                            .button(RichText::new("?").color(TEXT_PRIMARY))
+                            .add(egui::Button::new(RichText::new("?").color(TEXT_MUTED)).frame(false))
                             .on_hover_text("Über Screencraft")
                             .clicked()
                         {
                             self.page = SidebarPage::Ueber;
                         }
+                        let timer_col = if self.auto_stop_enabled {
+                            ACCENT_BLUE
+                        } else {
+                            TEXT_MUTED
+                        };
                         if ui
-                            .button(RichText::new("↻").color(TEXT_PRIMARY))
-                            .on_hover_text("Monitore & FFmpeg neu prüfen")
+                            .add(
+                                egui::Button::new(RichText::new("🕒").color(timer_col)).frame(false),
+                            )
+                            .on_hover_text("Aufnahme-Timer / Auto-Stopp")
                             .clicked()
                         {
-                            self.refresh_monitors();
-                            self.refresh_entries();
-                            self.set_status("Monitore und Dateiliste aktualisiert.", false);
+                            self.show_timer_modal = !self.show_timer_modal;
                         }
                         if ui
-                            .button(RichText::new("📁 Ordner").color(TEXT_PRIMARY))
+                            .add(
+                                egui::Button::new(RichText::new("📁").color(TEXT_MUTED))
+                                    .frame(false),
+                            )
                             .on_hover_text("Ausgabeordner öffnen")
                             .clicked()
                         {
                             self.open_output_dir();
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("↻").color(TEXT_MUTED))
+                                    .frame(false),
+                            )
+                            .on_hover_text("Monitore & Geräte aktualisieren")
+                            .clicked()
+                        {
+                            self.refresh_devices();
+                            self.refresh_entries();
+                            self.set_status("Monitore, Audio/Video-Geräte und Liste aktualisiert.", false);
                         }
                     });
                 });
@@ -375,8 +604,12 @@ impl ScreencraftApp {
     }
 
     fn render_action_toolbar(&mut self, ctx: &egui::Context) {
+        if self.toolbar_collapsed {
+            return;
+        }
         let is_recording = self.session.is_some();
         let is_paused = self.session.as_ref().is_some_and(|s| s.is_paused());
+        let supports_pause = self.session.as_ref().is_some_and(|s| s.supports_pause);
         let elapsed = self
             .session
             .as_ref()
@@ -388,112 +621,320 @@ impl ScreencraftApp {
                 Frame::default()
                     .fill(BG_TOOLBAR)
                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .inner_margin(Margin::symmetric(10, 8)),
+                    .inner_margin(Margin::symmetric(0, 0)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    // Links: Bandicam-ähnlicher Modus-Block (Bildschirmaufnahme aktiv)
-                    let mode_box = Frame::default()
-                        .fill(ACCENT_BLUE)
-                        .corner_radius(CornerRadius::same(4))
-                        .inner_margin(Margin::symmetric(12, 10));
-                    mode_box.show(ui, |ui| {
-                        ui.vertical_centered(|ui| {
-                            ui.label(
-                                RichText::new("🖥 Bildschirm")
-                                    .size(13.0)
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            );
-                        });
+                    ui.spacing_mut().item_spacing.x = 1.0;
+
+                    // 1) Bildschirm-Aufnahmemodus + Dropdown (Vollbild / Rechteck-Bereich)
+                    let screen_active = matches!(
+                        self.capture_mode,
+                        CaptureMode::ScreenFullscreen | CaptureMode::ScreenRegion(_)
+                    );
+                    let screen_bg = if screen_active { ACCENT_BLUE } else { BG_TILE };
+
+                    ui.add_enabled_ui(!is_recording, |ui| {
+                        let screen_btn = egui::Button::new(
+                            RichText::new(if matches!(self.capture_mode, CaptureMode::ScreenRegion(_)) {
+                                "⛶"
+                            } else {
+                                "🖥"
+                            })
+                            .size(22.0)
+                            .color(Color32::WHITE),
+                        )
+                        .fill(screen_bg)
+                        .corner_radius(CornerRadius::ZERO)
+                        .min_size(Vec2::new(60.0, 58.0));
+
+                        if ui
+                            .add(screen_btn)
+                            .on_hover_text("Bildschirmaufnahme (Vollbild)")
+                            .clicked()
+                        {
+                            self.capture_mode = CaptureMode::ScreenFullscreen;
+                            self.set_status("Modus: Vollbild-Bildschirmaufnahme", false);
+                        }
+
+                        // Schmaler Dropdown-Streifen neben dem Monitor-Button (wie bei Bandicam)
+                        let drop_resp = ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("▾").size(12.0).color(Color32::WHITE),
+                                )
+                                .fill(if screen_active {
+                                    ACCENT_BLUE_DARK
+                                } else {
+                                    Color32::from_rgb(48, 56, 68)
+                                })
+                                .corner_radius(CornerRadius::ZERO)
+                                .min_size(Vec2::new(18.0, 58.0)),
+                            )
+                            .on_hover_text("Vollbild oder Rechteck-Bereich wählen");
+                        let screen_popup_id = ui.make_persistent_id("screen_mode_popup");
+                        if drop_resp.clicked() {
+                            ui.memory_mut(|m| m.toggle_popup(screen_popup_id));
+                        }
+                        egui::popup_below_widget(
+                            ui,
+                            screen_popup_id,
+                            &drop_resp,
+                            egui::PopupCloseBehavior::CloseOnClick,
+                            |ui| {
+                                ui.set_min_width(180.0);
+                                if ui.button("🖥 Vollbild (Monitor)").clicked() {
+                                    self.capture_mode = CaptureMode::ScreenFullscreen;
+                                }
+                                if ui.button("⛶ Rechteck-Bereich...").clicked() {
+                                    self.capture_mode = CaptureMode::ScreenRegion(self.region);
+                                    self.show_region_modal = true;
+                                }
+                            },
+                        );
+
+                        // 2) HDMI / Gerät-Modus (Webcam / Capture Card via dshow)
+                        let dev_active = self.capture_mode == CaptureMode::Device;
+                        let dev_btn = egui::Button::new(
+                            RichText::new("HDMI\n📷").size(12.0).strong().color(Color32::WHITE),
+                        )
+                        .fill(if dev_active { ACCENT_BLUE } else { BG_TILE })
+                        .corner_radius(CornerRadius::ZERO)
+                        .min_size(Vec2::new(66.0, 58.0));
+                        if ui
+                            .add(dev_btn)
+                            .on_hover_text("Geräteaufnahme (Webcam / HDMI-Capture via DirectShow)")
+                            .clicked()
+                        {
+                            self.capture_mode = CaptureMode::Device;
+                            if let Some(dev) = self.active_video_device() {
+                                self.set_status(format!("Gerätemodus aktiv: {dev}"), false);
+                            } else {
+                                self.set_status(
+                                    "Kein Video-/HDMI-Gerät erkannt (prüfe ↻).",
+                                    true,
+                                );
+                            }
+                        }
+
+                        // 3) Spiel-Aufnahme-Preset (60 FPS + schnelles Encoding)
+                        let game_active = self.capture_mode == CaptureMode::GamePreset;
+                        let game_btn = egui::Button::new(
+                            RichText::new("🎮").size(22.0).color(Color32::WHITE),
+                        )
+                        .fill(if game_active { ACCENT_BLUE } else { BG_TILE })
+                        .corner_radius(CornerRadius::ZERO)
+                        .min_size(Vec2::new(66.0, 58.0));
+                        if ui
+                            .add(game_btn)
+                            .on_hover_text("Spiel-Preset (60 FPS Vollbild-Aufnahme)")
+                            .clicked()
+                        {
+                            self.capture_mode = CaptureMode::GamePreset;
+                            self.fps = 60;
+                            self.set_status("Spiel-Preset aktiviert (60 FPS).", false);
+                        }
                     });
 
                     ui.add_space(6.0);
 
-                    // Schnell-Info: Codec & FPS
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Codec:").size(11.0).color(TEXT_MUTED));
-                            ui.label(
-                                RichText::new(self.codec.short_label())
-                                    .size(11.5)
-                                    .strong()
-                                    .color(TEXT_PRIMARY),
-                            );
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Qualität:").size(11.0).color(TEXT_MUTED));
-                            ui.label(
-                                RichText::new(format!("{} FPS • CRF {}", self.fps, self.crf))
-                                    .size(11.5)
-                                    .color(TEXT_PRIMARY),
-                            );
-                        });
-                        if is_recording {
-                            let timer_color = if is_paused { PAUSE_AMBER } else { REC_RED };
-                            let state_label = if is_paused { "PAUSIERT" } else { "REC" };
-                            ui.label(
-                                RichText::new(format!(
-                                    "● {}  {}",
-                                    state_label,
-                                    format_duration(elapsed)
-                                ))
-                                .size(12.0)
-                                .strong()
-                                .color(timer_color),
-                            );
+                    // Mittlere 5 Schnell-Icons wie bei Bandicam
+                    ui.add_enabled_ui(!is_recording, |ui| {
+                        // 1. Webcam/Gerät-Wähler
+                        let cam_col = if self.capture_mode == CaptureMode::Device {
+                            ACCENT_BLUE
+                        } else if self.active_video_device().is_some() {
+                            TEXT_PRIMARY
                         } else {
-                            let ff_text = if self.ffmpeg_ok {
-                                "FFmpeg bereit"
+                            TEXT_MUTED
+                        };
+                        let cam_resp = ui
+                            .add(
+                                egui::Button::new(RichText::new("🎥").size(17.0).color(cam_col))
+                                    .fill(Color32::from_rgb(30, 34, 40))
+                                    .min_size(Vec2::new(40.0, 40.0))
+                                    .corner_radius(CornerRadius::same(3)),
+                            )
+                            .on_hover_text("Webcam / Videogerät auswählen");
+                        let cam_popup_id = ui.make_persistent_id("cam_device_popup");
+                        if cam_resp.clicked() {
+                            ui.memory_mut(|m| m.toggle_popup(cam_popup_id));
+                        }
+                        egui::popup_below_widget(
+                            ui,
+                            cam_popup_id,
+                            &cam_resp,
+                            egui::PopupCloseBehavior::CloseOnClick,
+                            |ui| {
+                                ui.set_min_width(220.0);
+                                if self.dshow.video_devices.is_empty() {
+                                    ui.label("Keine Kamera erkannt.");
+                                } else {
+                                    for (i, name) in self.dshow.video_devices.iter().enumerate() {
+                                        if ui
+                                            .selectable_label(self.selected_video == Some(i), name)
+                                            .clicked()
+                                        {
+                                            self.selected_video = Some(i);
+                                            self.capture_mode = CaptureMode::Device;
+                                        }
+                                    }
+                                }
+                            },
+                        );
+
+                        // 2. System-Audio (falls Loopback/Stereomix vorhanden)
+                        let sys_col = if self.system_audio_enabled {
+                            STATUS_OK
+                        } else {
+                            TEXT_MUTED
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("🔊").size(17.0).color(sys_col))
+                                    .frame(false)
+                                    .min_size(Vec2::new(34.0, 40.0)),
+                            )
+                            .on_hover_text("System-Audio (erfordert Windows Stereomix / Loopback)")
+                            .clicked()
+                        {
+                            self.system_audio_enabled = !self.system_audio_enabled;
+                            if self.system_audio_enabled && self.active_audio_device().is_none() {
+                                self.system_audio_enabled = false;
+                                self.set_status(
+                                    "Kein System-Loopback/Stereomix aktiv – nutze 🎙 für Mikrofon.",
+                                    true,
+                                );
+                            }
+                        }
+
+                        // 3. Mikrofon-Toggle + Dropdown
+                        let mic_col = if self.mic_enabled {
+                            STATUS_OK
+                        } else {
+                            TEXT_MUTED
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("🎙").size(17.0).color(mic_col))
+                                    .frame(false)
+                                    .min_size(Vec2::new(28.0, 40.0)),
+                            )
+                            .on_hover_text("Mikrofon in Aufnahme einbinden (An/Aus)")
+                            .clicked()
+                        {
+                            if self.dshow.audio_devices.is_empty() {
+                                self.set_status("Kein Mikrofon erkannt.", true);
                             } else {
-                                "FFmpeg fehlt"
-                            };
-                            let ff_col = if self.ffmpeg_ok {
-                                STATUS_OK
-                            } else {
-                                STATUS_ERR
-                            };
-                            ui.label(RichText::new(ff_text).size(11.0).color(ff_col));
+                                self.mic_enabled = !self.mic_enabled;
+                                self.set_status(
+                                    if self.mic_enabled {
+                                        "Mikrofon-Aufnahme aktiviert."
+                                    } else {
+                                        "Mikrofon-Aufnahme deaktiviert."
+                                    },
+                                    false,
+                                );
+                            }
+                        }
+                        let mic_drop = ui
+                            .add(
+                                egui::Button::new(RichText::new("▾").size(10.0).color(TEXT_MUTED))
+                                    .frame(false)
+                                    .min_size(Vec2::new(14.0, 40.0)),
+                            )
+                            .on_hover_text("Mikrofon-Gerät wählen");
+                        let mic_popup_id = ui.make_persistent_id("mic_device_popup");
+                        if mic_drop.clicked() {
+                            ui.memory_mut(|m| m.toggle_popup(mic_popup_id));
+                        }
+                        egui::popup_below_widget(
+                            ui,
+                            mic_popup_id,
+                            &mic_drop,
+                            egui::PopupCloseBehavior::CloseOnClick,
+                            |ui| {
+                                ui.set_min_width(240.0);
+                                if self.dshow.audio_devices.is_empty() {
+                                    ui.label("Keine Audiogeräte gefunden.");
+                                } else {
+                                    for (i, dev) in self.dshow.audio_devices.iter().enumerate() {
+                                        if ui
+                                            .selectable_label(self.selected_audio == Some(i), dev)
+                                            .clicked()
+                                        {
+                                            self.selected_audio = Some(i);
+                                            self.mic_enabled = true;
+                                        }
+                                    }
+                                }
+                            },
+                        );
+
+                        // Trennstrich
+                        ui.label(RichText::new("|").size(22.0).color(BORDER_SUBTLE));
+
+                        // 4. Hotkeys / Tastenkürzel
+                        ui.add(
+                            egui::Button::new(RichText::new("🖱").size(16.0).color(TEXT_MUTED))
+                                .frame(false)
+                                .min_size(Vec2::new(30.0, 40.0)),
+                        )
+                        .on_hover_text("Hotkeys im Fenster: F12 = REC/Stop • F9 = Pause • F11 = Foto");
+
+                        ui.label(RichText::new("|").size(22.0).color(BORDER_SUBTLE));
+
+                        // 5. Text-Overlay Toggle (echter FFmpeg drawtext Filter!)
+                        let txt_col = if self.text_overlay_enabled {
+                            ACCENT_BLUE
+                        } else {
+                            TEXT_MUTED
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("T").size(18.0).strong().color(txt_col),
+                                )
+                                .frame(false)
+                                .min_size(Vec2::new(30.0, 40.0)),
+                            )
+                            .on_hover_text("Text-Overlay / Wasserzeichen konfigurieren")
+                            .clicked()
+                        {
+                            self.show_overlay_popup = !self.show_overlay_popup;
                         }
                     });
 
-                    // Rechts: Pause, großer runder REC-Button, Screenshot-Button
+                    // Rechts: Timer (falls Aufnahme läuft), Pause, Großer runder REC-Button, Kamera
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_space(6.0);
                         let shot_btn = egui::Button::new(
                             RichText::new("📷").size(18.0).color(TEXT_PRIMARY),
                         )
-                        .min_size(Vec2::new(40.0, 40.0))
-                        .corner_radius(CornerRadius::same(4));
+                        .frame(false)
+                        .min_size(Vec2::new(34.0, 44.0));
                         if ui
                             .add(shot_btn)
-                            .on_hover_text("Screenshot aufnehmen")
+                            .on_hover_text("Screenshot aufnehmen (F11)")
                             .clicked()
                         {
                             self.capture_screenshot();
                         }
 
-                        ui.add_space(6.0);
+                        ui.add_space(4.0);
 
-                        // Großer roter REC / STOP Kreis
+                        // Großer roter REC-Kreis wie bei Bandicam
                         let (rec_rect, rec_resp) =
-                            ui.allocate_exact_size(Vec2::new(54.0, 54.0), Sense::click());
+                            ui.allocate_exact_size(Vec2::new(56.0, 56.0), Sense::click());
                         let center = rec_rect.center();
-                        let base_col = if is_recording {
+                        let fill = if is_recording {
                             REC_RED_ACTIVE
+                        } else if rec_resp.hovered() {
+                            REC_RED.gamma_multiply(1.12)
                         } else {
                             REC_RED
                         };
-                        let fill = if rec_resp.hovered() {
-                            base_col.gamma_multiply(1.12)
-                        } else {
-                            base_col
-                        };
-                        ui.painter().circle_filled(center, 25.0, fill);
-                        ui.painter().circle_stroke(
-                            center,
-                            25.0,
-                            Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 65)),
-                        );
+                        ui.painter().circle_filled(center, 26.0, fill);
                         if is_recording {
                             let sq = egui::Rect::from_center_size(center, Vec2::splat(16.0));
                             ui.painter()
@@ -503,43 +944,59 @@ impl ScreencraftApp {
                                 center,
                                 Align2::CENTER_CENTER,
                                 "REC",
-                                FontId::proportional(15.0),
+                                FontId::proportional(16.0),
                                 Color32::WHITE,
                             );
                         }
-                        let rec_clicked = rec_resp
+                        if rec_resp
                             .on_hover_text(if is_recording {
-                                "Aufnahme stoppen"
+                                "Aufnahme stoppen (F12)"
                             } else {
-                                "Aufnahme starten"
+                                "Aufnahme starten (F12)"
                             })
-                            .clicked();
-                        if rec_clicked {
+                            .clicked()
+                        {
                             self.toggle_recording();
                         }
 
-                        ui.add_space(6.0);
+                        ui.add_space(4.0);
 
                         let pause_col = if is_paused {
                             PAUSE_AMBER
-                        } else if is_recording {
+                        } else if is_recording && supports_pause {
                             TEXT_PRIMARY
                         } else {
-                            TEXT_MUTED
+                            Color32::from_rgb(95, 102, 114)
                         };
                         let pause_btn = egui::Button::new(
-                            RichText::new("⏸").size(18.0).color(pause_col),
+                            RichText::new("⏸").size(19.0).color(pause_col),
                         )
-                        .min_size(Vec2::new(38.0, 40.0))
-                        .corner_radius(CornerRadius::same(4));
+                        .frame(false)
+                        .min_size(Vec2::new(32.0, 44.0));
                         if ui
-                            .add_enabled(is_recording, pause_btn)
-                            .on_hover_text("Aufnahme pausieren / fortsetzen")
+                            .add_enabled(is_recording && supports_pause, pause_btn)
+                            .on_hover_text(if is_recording && !supports_pause {
+                                "Pause bei aktiver Audio-/Geräteaufnahme deaktiviert"
+                            } else {
+                                "Aufnahme pausieren / fortsetzen (F9)"
+                            })
                             .clicked()
                         {
                             if let Some(session) = self.session.as_mut() {
                                 session.toggle_pause();
                             }
+                        }
+
+                        if is_recording {
+                            ui.add_space(6.0);
+                            let t_col = if is_paused { PAUSE_AMBER } else { REC_RED };
+                            ui.label(
+                                RichText::new(format_duration(elapsed))
+                                    .monospace()
+                                    .size(13.0)
+                                    .strong()
+                                    .color(t_col),
+                            );
                         }
                     });
                 });
@@ -551,44 +1008,103 @@ impl ScreencraftApp {
         egui::TopBottomPanel::top("monitor_strip")
             .frame(
                 Frame::default()
-                    .fill(Color32::from_rgb(35, 40, 48))
+                    .fill(BG_STRIP)
                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .inner_margin(Margin::symmetric(10, 5)),
+                    .inner_margin(Margin::symmetric(10, 4)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("⛶").size(14.0).color(TEXT_MUTED));
-                    let current_text = self
-                        .monitors
-                        .get(self.selected_monitor)
-                        .map(|m| m.banner_text.as_str())
-                        .unwrap_or("Bildschirm 1");
+
+                    let banner = match self.capture_mode {
+                        CaptureMode::ScreenRegion(_) => format!(
+                            "Bereich: {}x{} - ({}, {}) - Bildschirm {}",
+                            self.region.width,
+                            self.region.height,
+                            self.region.x,
+                            self.region.y,
+                            self.selected_monitor + 1
+                        ),
+                        CaptureMode::Device => format!(
+                            "Gerät: {}",
+                            self.active_video_device()
+                                .unwrap_or_else(|| "Keine Kamera".into())
+                        ),
+                        _ => self
+                            .monitors
+                            .get(self.selected_monitor)
+                            .map(|m| m.banner_text.clone())
+                            .unwrap_or_else(|| "Bildschirm 1".into()),
+                    };
 
                     ui.add_enabled_ui(!is_recording, |ui| {
                         egui::ComboBox::from_id_salt("monitor_selector")
-                            .selected_text(RichText::new(current_text).size(12.0))
-                            .width(360.0)
+                            .selected_text(RichText::new(banner).size(12.0).color(TEXT_PRIMARY))
+                            .width(370.0)
                             .show_ui(ui, |ui| {
                                 for m in &self.monitors {
-                                    ui.selectable_value(
-                                        &mut self.selected_monitor,
-                                        m.index,
-                                        &m.banner_text,
-                                    );
+                                    if ui
+                                        .selectable_label(
+                                            self.selected_monitor == m.index
+                                                && !matches!(
+                                                    self.capture_mode,
+                                                    CaptureMode::ScreenRegion(_)
+                                                ),
+                                            &m.banner_text,
+                                        )
+                                        .clicked()
+                                    {
+                                        self.selected_monitor = m.index;
+                                        if self.capture_mode == CaptureMode::Device {
+                                            self.capture_mode = CaptureMode::ScreenFullscreen;
+                                        }
+                                    }
+                                }
+                                ui.separator();
+                                if ui.button("⛶ Rechteck-Bereich anpassen...").clicked() {
+                                    self.capture_mode = CaptureMode::ScreenRegion(self.region);
+                                    self.show_region_modal = true;
                                 }
                             });
                     });
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let chev = if self.toolbar_collapsed { "⌄" } else { "⌃" };
                         if ui
-                            .selectable_label(self.page == SidebarPage::Bild, "🖼")
+                            .add(egui::Button::new(RichText::new(chev).color(TEXT_MUTED)).frame(false))
+                            .on_hover_text("Werkzeugleiste ein-/ausblenden")
+                            .clicked()
+                        {
+                            self.toolbar_collapsed = !self.toolbar_collapsed;
+                        }
+                        ui.label(RichText::new("|").color(BORDER_SUBTLE));
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("🎙").color(if self.mic_enabled {
+                                        STATUS_OK
+                                    } else {
+                                        TEXT_MUTED
+                                    }),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text("Audios & Mikrofon")
+                            .clicked()
+                        {
+                            self.page = SidebarPage::Start;
+                            self.start_tab = StartTab::Audios;
+                            self.refresh_entries();
+                        }
+                        if ui
+                            .add(egui::Button::new(RichText::new("🖼").color(TEXT_MUTED)).frame(false))
                             .on_hover_text("Bildeinstellungen")
                             .clicked()
                         {
                             self.page = SidebarPage::Bild;
                         }
                         if ui
-                            .selectable_label(self.page == SidebarPage::Video, "🎬")
+                            .add(egui::Button::new(RichText::new("🎬").color(TEXT_MUTED)).frame(false))
                             .on_hover_text("Video- & Codec-Einstellungen")
                             .clicked()
                         {
@@ -623,55 +1139,73 @@ impl ScreencraftApp {
     fn render_sidebar(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("sidebar")
             .resizable(false)
-            .exact_width(176.0)
+            .exact_width(178.0)
             .frame(
                 Frame::default()
                     .fill(BG_SIDEBAR)
                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .inner_margin(Margin::symmetric(8, 12)),
+                    .inner_margin(Margin::symmetric(0, 12)),
             )
             .show(ctx, |ui| {
                 let nav_items = [
-                    (SidebarPage::Start, "🏠  Start"),
-                    (SidebarPage::Allgemein, "⚙  Allgemein"),
-                    (SidebarPage::Video, "🎬  Video"),
-                    (SidebarPage::Bild, "🖼  Bild"),
-                    (SidebarPage::Ueber, "ℹ  Über Screencraft"),
+                    (SidebarPage::Start, "🏠   Start"),
+                    (SidebarPage::Allgemein, "⚙   Allgemein"),
+                    (SidebarPage::Video, "🎬   Video"),
+                    (SidebarPage::Bild, "🖼   Bild"),
+                    (SidebarPage::Ueber, "ℹ   Über Screencraft"),
                 ];
 
                 for (target, label) in nav_items {
                     let active = self.page == target;
                     let fill = if active {
-                        ACCENT_BLUE_DARK
+                        Color32::from_rgb(35, 40, 48)
                     } else {
                         Color32::TRANSPARENT
                     };
-                    let text_col = if active { Color32::WHITE } else { TEXT_PRIMARY };
-                    let btn = egui::Button::new(
-                        RichText::new(label).size(13.5).color(text_col),
-                    )
-                    .fill(fill)
-                    .min_size(Vec2::new(160.0, 34.0))
-                    .corner_radius(CornerRadius::same(4));
+                    let text_col = if active { Color32::WHITE } else { TEXT_MUTED };
 
-                    if ui.add(btn).clicked() {
+                    let (rect, resp) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), 38.0),
+                        Sense::click(),
+                    );
+                    let bg = if !active && resp.hovered() {
+                        Color32::from_rgb(52, 59, 70)
+                    } else {
+                        fill
+                    };
+                    ui.painter().rect_filled(rect, CornerRadius::ZERO, bg);
+                    if active {
+                        let bar = egui::Rect::from_min_size(
+                            rect.min,
+                            Vec2::new(3.0, rect.height()),
+                        );
+                        ui.painter()
+                            .rect_filled(bar, CornerRadius::ZERO, ACCENT_BLUE);
+                    }
+                    ui.painter().text(
+                        egui::pos2(rect.left() + 18.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        label,
+                        FontId::proportional(13.5),
+                        text_col,
+                    );
+                    if resp.clicked() {
                         self.page = target;
                     }
-                    ui.add_space(4.0);
                 }
 
                 ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                     let cut_btn = egui::Button::new(
                         RichText::new("SCREENCUT  >>>")
                             .size(12.5)
                             .strong()
-                            .color(TEXT_PRIMARY),
+                            .color(TEXT_MUTED),
                     )
-                    .fill(Color32::from_rgb(32, 36, 44))
+                    .fill(Color32::from_rgb(33, 38, 46))
                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .min_size(Vec2::new(158.0, 32.0))
-                    .corner_radius(CornerRadius::same(4));
+                    .min_size(Vec2::new(146.0, 32.0))
+                    .corner_radius(CornerRadius::same(2));
 
                     if ui
                         .add(cut_btn)
@@ -685,8 +1219,9 @@ impl ScreencraftApp {
     }
 
     fn render_start_page(&mut self, ui: &mut egui::Ui) {
-        // Sub-Tabs: Aufnahme | Videos | Bilder | Audios
+        ui.add_space(2.0);
         ui.horizontal(|ui| {
+            ui.add_space(8.0);
             let tabs = [
                 (StartTab::Aufnahme, "Aufnahme"),
                 (StartTab::Videos, "Videos"),
@@ -695,15 +1230,23 @@ impl ScreencraftApp {
             ];
             for (i, (tab, title)) in tabs.into_iter().enumerate() {
                 if i > 0 {
+                    ui.add_space(6.0);
                     ui.label(RichText::new("|").color(BORDER_SUBTLE));
+                    ui.add_space(6.0);
                 }
                 let selected = self.start_tab == tab;
                 let text = if selected {
-                    RichText::new(title).size(13.5).strong().color(Color32::WHITE)
+                    RichText::new(title)
+                        .size(13.5)
+                        .strong()
+                        .color(Color32::WHITE)
                 } else {
                     RichText::new(title).size(13.5).color(TEXT_MUTED)
                 };
-                if ui.selectable_label(selected, text).clicked() {
+                if ui
+                    .add(egui::Button::new(text).frame(false))
+                    .clicked()
+                {
                     self.start_tab = tab;
                     self.selected_entry = None;
                     self.refresh_entries();
@@ -711,38 +1254,32 @@ impl ScreencraftApp {
             }
         });
 
-        ui.add_space(8.0);
+        ui.add_space(4.0);
+        ui.separator();
 
-        // Pfadzeile wie bei Bandicam
-        Frame::default()
-            .fill(BG_CARD)
-            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(3))
-            .inner_margin(Margin::symmetric(8, 5))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let path_str = self.output_dir.to_string_lossy().to_string();
-                    ui.label(RichText::new(path_str).size(12.0).color(TEXT_MUTED));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .small_button("📂")
-                            .on_hover_text("Ausgabeordner ändern")
-                            .clicked()
-                        {
-                            self.choose_output_dir();
-                        }
-                        if ui
-                            .small_button("↗")
-                            .on_hover_text("Ordner im Explorer öffnen")
-                            .clicked()
-                        {
-                            self.open_output_dir();
-                        }
-                    });
-                });
+        // Pfadzeile exakt wie bei Bandicam
+        ui.horizontal(|ui| {
+            let path_str = self.output_dir.to_string_lossy().to_string();
+            ui.label(RichText::new(path_str).size(12.5).color(TEXT_MUTED));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add(egui::Button::new(RichText::new("/").color(TEXT_MUTED)).frame(false))
+                    .on_hover_text("Ausgabeordner ändern")
+                    .clicked()
+                {
+                    self.choose_output_dir();
+                }
+                if ui
+                    .add(egui::Button::new(RichText::new("📁").color(TEXT_MUTED)).frame(false))
+                    .on_hover_text("Ordner im Explorer öffnen")
+                    .clicked()
+                {
+                    self.open_output_dir();
+                }
             });
+        });
 
-        ui.add_space(8.0);
+        ui.separator();
 
         if self.start_tab == StartTab::Aufnahme {
             self.render_live_capture_tab(ui);
@@ -754,6 +1291,7 @@ impl ScreencraftApp {
     fn render_live_capture_tab(&mut self, ui: &mut egui::Ui) {
         let is_recording = self.session.is_some();
         let is_paused = self.session.as_ref().is_some_and(|s| s.is_paused());
+        let supports_pause = self.session.as_ref().is_some_and(|s| s.supports_pause);
         let elapsed = self
             .session
             .as_ref()
@@ -763,7 +1301,7 @@ impl ScreencraftApp {
         Frame::default()
             .fill(BG_CARD)
             .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(6))
+            .corner_radius(CornerRadius::same(4))
             .inner_margin(Margin::same(16))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -800,12 +1338,19 @@ impl ScreencraftApp {
                         );
                         ui.end_row();
 
-                        ui.label(RichText::new("Monitor:").color(TEXT_MUTED));
+                        ui.label(RichText::new("Quelle:").color(TEXT_MUTED));
                         ui.label(RichText::new(monitor_text).color(TEXT_PRIMARY));
                         ui.end_row();
 
                         ui.label(RichText::new("Codec:").color(TEXT_MUTED));
                         ui.label(RichText::new(self.codec.label()).color(TEXT_PRIMARY));
+                        ui.end_row();
+
+                        ui.label(RichText::new("Audio:").color(TEXT_MUTED));
+                        let audio_desc = self
+                            .active_audio_device()
+                            .unwrap_or_else(|| "Stumm (ohne Audio)".into());
+                        ui.label(RichText::new(audio_desc).color(TEXT_PRIMARY));
                         ui.end_row();
 
                         ui.label(RichText::new("Parameter:").color(TEXT_MUTED));
@@ -835,7 +1380,7 @@ impl ScreencraftApp {
                         self.toggle_recording();
                     }
 
-                    if is_recording {
+                    if is_recording && supports_pause {
                         let p_label = if is_paused {
                             "▶ Fortsetzen"
                         } else {
@@ -868,97 +1413,143 @@ impl ScreencraftApp {
     }
 
     fn render_media_list_tab(&mut self, ui: &mut egui::Ui) {
-        let list_height = (ui.available_height() - 78.0).max(120.0);
+        let extra_row = if self.start_tab == StartTab::Audios {
+            34.0
+        } else {
+            0.0
+        };
+        let list_height = (ui.available_height() - 78.0 - extra_row).max(120.0);
 
-        Frame::default()
-            .fill(Color32::from_rgb(26, 30, 36))
-            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(3))
-            .inner_margin(Margin::same(4))
+        if self.start_tab == StartTab::Audios {
+            ui.horizontal(|ui| {
+                let is_rec = self.session.is_some();
+                let btn_text = if is_rec {
+                    "⏹ Audio-Aufnahme stoppen"
+                } else {
+                    "🎙 Audio-Aufnahme (.m4a) starten"
+                };
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(btn_text).color(Color32::WHITE))
+                            .fill(if is_rec { REC_RED_ACTIVE } else { ACCENT_BLUE_DARK }),
+                    )
+                    .clicked()
+                {
+                    self.toggle_audio_only_recording();
+                }
+                if let Some(dev) = self
+                    .selected_audio
+                    .and_then(|i| self.dshow.audio_devices.get(i))
+                {
+                    ui.label(RichText::new(dev).size(11.5).color(TEXT_MUTED));
+                }
+            });
+            ui.add_space(6.0);
+        }
+
+        ScrollArea::vertical()
+            .id_salt("media_list_scroll")
+            .max_height(list_height)
+            .min_scrolled_height(list_height)
             .show(ui, |ui| {
-                ScrollArea::vertical()
-                    .id_salt("media_list_scroll")
-                    .max_height(list_height)
-                    .min_scrolled_height(list_height)
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        if self.entries.is_empty() {
-                            ui.add_space(24.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    RichText::new("Noch keine Dateien in dieser Kategorie.")
-                                        .color(TEXT_MUTED),
-                                );
-                            });
-                            return;
-                        }
-
-                        for idx in 0..self.entries.len() {
-                            let selected = self.selected_entry == Some(idx);
-                            let name = self.entries[idx].name.clone();
-                            let size_text = format_bytes(self.entries[idx].size_bytes);
-
-                            let row_bg = if selected {
-                                ACCENT_BLUE_DARK
-                            } else {
-                                Color32::TRANSPARENT
-                            };
-                            let (rect, resp) = ui.allocate_exact_size(
-                                Vec2::new(ui.available_width(), 26.0),
-                                Sense::click(),
-                            );
-                            let final_bg = if !selected && resp.hovered() {
-                                BG_HOVER
-                            } else {
-                                row_bg
-                            };
-                            ui.painter().rect_filled(rect, CornerRadius::same(2), final_bg);
-
-                            ui.painter().text(
-                                egui::pos2(rect.left() + 8.0, rect.center().y),
-                                Align2::LEFT_CENTER,
-                                &name,
-                                FontId::proportional(13.0),
-                                TEXT_PRIMARY,
-                            );
-                            ui.painter().text(
-                                egui::pos2(rect.right() - 8.0, rect.center().y),
-                                Align2::RIGHT_CENTER,
-                                &size_text,
-                                FontId::proportional(12.0),
-                                if selected { Color32::WHITE } else { TEXT_MUTED },
-                            );
-
-                            if resp.clicked() {
-                                self.selected_entry = Some(idx);
-                            }
-                            if resp.double_clicked() {
-                                let path = self.entries[idx].path.clone();
-                                if let Err(err) = opener::open(&path) {
-                                    self.set_status(format!("Öffnen fehlgeschlagen: {err}"), true);
-                                }
-                            }
-                        }
+                ui.set_min_width(ui.available_width());
+                if self.entries.is_empty() {
+                    ui.add_space(28.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("Noch keine Dateien in dieser Kategorie.")
+                                .color(TEXT_MUTED),
+                        );
                     });
+                    return;
+                }
+
+                for idx in 0..self.entries.len() {
+                    let selected = self.selected_entry == Some(idx);
+                    let name = self.entries[idx].name.clone();
+                    let size_text = format_bytes(self.entries[idx].size_bytes);
+
+                    let row_bg = if selected {
+                        ACCENT_BLUE_DARK
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let (rect, resp) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), 25.0),
+                        Sense::click(),
+                    );
+                    let final_bg = if !selected && resp.hovered() {
+                        BG_HOVER
+                    } else {
+                        row_bg
+                    };
+                    ui.painter()
+                        .rect_filled(rect, CornerRadius::same(2), final_bg);
+
+                    ui.painter().text(
+                        egui::pos2(rect.left() + 6.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        &name,
+                        FontId::proportional(13.0),
+                        TEXT_PRIMARY,
+                    );
+                    ui.painter().text(
+                        egui::pos2(rect.right() - 10.0, rect.center().y),
+                        Align2::RIGHT_CENTER,
+                        &size_text,
+                        FontId::proportional(12.5),
+                        if selected { Color32::WHITE } else { TEXT_MUTED },
+                    );
+
+                    if resp.clicked() {
+                        self.selected_entry = Some(idx);
+                    }
+                    if resp.double_clicked() {
+                        let path = self.entries[idx].path.clone();
+                        if let Err(err) = opener::open(&path) {
+                            self.set_status(format!("Öffnen fehlgeschlagen: {err}"), true);
+                        }
+                    }
+                }
             });
 
-        ui.add_space(6.0);
+        ui.separator();
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(RichText::new("☰ sortiert nach Datum").size(11.5).color(TEXT_MUTED));
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(format!("☰ {}", self.sort_order.label()))
+                            .size(11.5)
+                            .color(TEXT_MUTED),
+                    )
+                    .frame(false),
+                )
+                .on_hover_text("Sortierreihenfolge wechseln")
+                .clicked()
+            {
+                self.sort_order = self.sort_order.next();
+                self.refresh_entries();
+            }
         });
 
         ui.add_space(4.0);
         let has_sel = self.selected_entry_path().is_some();
         let is_video = self
             .selected_entry_path()
-            .and_then(|p| p.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()))
+            .and_then(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+            })
             .is_some_and(|e| matches!(e.as_str(), "mp4" | "mkv" | "webm" | "mov" | "avi"));
 
         ui.columns(4, |cols| {
             if cols[0]
                 .add_enabled(
                     has_sel,
-                    egui::Button::new("Abspielen").min_size(Vec2::new(cols[0].available_width(), 30.0)),
+                    egui::Button::new("Abspielen")
+                        .corner_radius(CornerRadius::ZERO)
+                        .min_size(Vec2::new(cols[0].available_width(), 30.0)),
                 )
                 .clicked()
             {
@@ -972,7 +1563,9 @@ impl ScreencraftApp {
             if cols[1]
                 .add_enabled(
                     has_sel && is_video,
-                    egui::Button::new("Bearbeiten").min_size(Vec2::new(cols[1].available_width(), 30.0)),
+                    egui::Button::new("Bearbeiten")
+                        .corner_radius(CornerRadius::ZERO)
+                        .min_size(Vec2::new(cols[1].available_width(), 30.0)),
                 )
                 .on_hover_text("Verlustfreier Schnitt mit Screencut")
                 .clicked()
@@ -983,6 +1576,7 @@ impl ScreencraftApp {
             if cols[2]
                 .add(
                     egui::Button::new("Ordner öffnen")
+                        .corner_radius(CornerRadius::ZERO)
                         .min_size(Vec2::new(cols[2].available_width(), 30.0)),
                 )
                 .clicked()
@@ -993,7 +1587,9 @@ impl ScreencraftApp {
             if cols[3]
                 .add_enabled(
                     has_sel,
-                    egui::Button::new("Löschen").min_size(Vec2::new(cols[3].available_width(), 30.0)),
+                    egui::Button::new("Löschen")
+                        .corner_radius(CornerRadius::ZERO)
+                        .min_size(Vec2::new(cols[3].available_width(), 30.0)),
                 )
                 .clicked()
             {
@@ -1018,18 +1614,15 @@ impl ScreencraftApp {
         Frame::default()
             .fill(BG_CARD)
             .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(6))
+            .corner_radius(CornerRadius::same(4))
             .inner_margin(Margin::same(14))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.label(RichText::new("Ausgabeordner").strong().color(TEXT_PRIMARY));
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(self.output_dir.to_string_lossy().to_string())
-                            .color(TEXT_MUTED),
-                    );
-                });
+                ui.label(
+                    RichText::new(self.output_dir.to_string_lossy().to_string()).color(TEXT_MUTED),
+                );
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.button("Ordner wählen...").clicked() {
@@ -1045,17 +1638,50 @@ impl ScreencraftApp {
         Frame::default()
             .fill(BG_CARD)
             .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(6))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(Margin::same(14))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    RichText::new("Auto-Stopp Timer & Tastenkürzel")
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add_space(6.0);
+                ui.checkbox(
+                    &mut self.auto_stop_enabled,
+                    "Aufnahme automatisch stoppen nach Zeitlimit",
+                );
+                if self.auto_stop_enabled {
+                    ui.horizontal(|ui| {
+                        ui.label("Dauer (Sekunden):");
+                        ui.add(
+                            egui::DragValue::new(&mut self.auto_stop_seconds)
+                                .speed(5.0)
+                                .range(5..=86_400),
+                        );
+                    });
+                }
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Hotkeys (bei aktivem Fenster): F12 = REC/Stop • F9 = Pause • F11 = Screenshot")
+                        .size(11.5)
+                        .color(TEXT_MUTED),
+                );
+            });
+
+        ui.add_space(10.0);
+        Frame::default()
+            .fill(BG_CARD)
+            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(4))
             .inner_margin(Margin::same(14))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.label(RichText::new("FFmpeg-Status").strong().color(TEXT_PRIMARY));
                 ui.add_space(4.0);
                 if self.ffmpeg_ok {
-                    ui.label(
-                        RichText::new("✓ FFmpeg ist im PATH verfügbar.")
-                            .color(STATUS_OK),
-                    );
+                    ui.label(RichText::new("✓ FFmpeg ist im PATH verfügbar.").color(STATUS_OK));
                 } else {
                     ui.label(
                         RichText::new("✗ FFmpeg nicht gefunden. Installiere es z. B. über:")
@@ -1064,22 +1690,22 @@ impl ScreencraftApp {
                     ui.monospace("winget install Gyan.FFmpeg");
                 }
                 ui.add_space(8.0);
-                if ui.button("Erneut prüfen").clicked() {
-                    self.refresh_monitors();
+                if ui.button("Geräte & FFmpeg neu prüfen").clicked() {
+                    self.refresh_devices();
                 }
             });
     }
 
     fn render_video_page(&mut self, ui: &mut egui::Ui) {
         let locked = self.session.is_some();
-        ui.heading(RichText::new("Video & Kompression").color(TEXT_PRIMARY));
+        ui.heading(RichText::new("Video, Audio & Kompression").color(TEXT_PRIMARY));
         ui.add_space(10.0);
 
         ui.add_enabled_ui(!locked, |ui| {
             Frame::default()
                 .fill(BG_CARD)
                 .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                .corner_radius(CornerRadius::same(6))
+                .corner_radius(CornerRadius::same(4))
                 .inner_margin(Margin::same(14))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
@@ -1090,7 +1716,7 @@ impl ScreencraftApp {
                     }
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new("Tipp: H.265 (HEVC) und AV1 erzeugen deutlich kleinere MP4-Dateien als H.264 bei gleicher Schärfe.")
+                        RichText::new("H.265 (HEVC) und AV1 erzeugen deutlich kleinere MP4-Dateien als H.264 bei gleicher Schärfe.")
                             .size(11.5)
                             .color(TEXT_MUTED),
                     );
@@ -1101,11 +1727,15 @@ impl ScreencraftApp {
             Frame::default()
                 .fill(BG_CARD)
                 .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                .corner_radius(CornerRadius::same(6))
+                .corner_radius(CornerRadius::same(4))
                 .inner_margin(Margin::same(14))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    ui.label(RichText::new("Bildrate (FPS) & Qualität (CRF)").strong().color(TEXT_PRIMARY));
+                    ui.label(
+                        RichText::new("Bildrate (FPS) & Qualität (CRF)")
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
                     ui.add_space(8.0);
 
                     ui.horizontal(|ui| {
@@ -1123,6 +1753,47 @@ impl ScreencraftApp {
                             .size(11.5)
                             .color(TEXT_MUTED),
                     );
+                });
+
+            ui.add_space(10.0);
+
+            Frame::default()
+                .fill(BG_CARD)
+                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(
+                        RichText::new("Mikrofon & Text-Overlay")
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.add_space(6.0);
+                    ui.checkbox(&mut self.mic_enabled, "Mikrofon mit aufnehmen (AAC 128 kbps)");
+                    if self.mic_enabled {
+                        if self.dshow.audio_devices.is_empty() {
+                            ui.label(RichText::new("Kein Mikrofon erkannt.").color(STATUS_ERR));
+                        } else {
+                            let cur = self
+                                .selected_audio
+                                .and_then(|i| self.dshow.audio_devices.get(i))
+                                .cloned()
+                                .unwrap_or_default();
+                            egui::ComboBox::from_id_salt("video_audio_dev")
+                                .selected_text(cur)
+                                .show_ui(ui, |ui| {
+                                    for (i, d) in self.dshow.audio_devices.iter().enumerate() {
+                                        ui.selectable_value(&mut self.selected_audio, Some(i), d);
+                                    }
+                                });
+                        }
+                    }
+                    ui.add_space(6.0);
+                    ui.checkbox(&mut self.text_overlay_enabled, "Text-Wasserzeichen einblenden");
+                    if self.text_overlay_enabled {
+                        ui.text_edit_singleline(&mut self.overlay_text);
+                    }
                 });
         });
 
@@ -1142,7 +1813,7 @@ impl ScreencraftApp {
         Frame::default()
             .fill(BG_CARD)
             .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(6))
+            .corner_radius(CornerRadius::same(4))
             .inner_margin(Margin::same(14))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -1152,7 +1823,7 @@ impl ScreencraftApp {
                     ui.radio_value(&mut self.shot_format, fmt, fmt.label());
                 }
                 ui.add_space(12.0);
-                if ui.button("📷 Jetzt Screenshot aufnehmen").clicked() {
+                if ui.button("📷 Jetzt Screenshot aufnehmen (F11)").clicked() {
                     self.capture_screenshot();
                 }
             });
@@ -1165,7 +1836,7 @@ impl ScreencraftApp {
         Frame::default()
             .fill(BG_CARD)
             .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(6))
+            .corner_radius(CornerRadius::same(4))
             .inner_margin(Margin::same(16))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -1179,108 +1850,216 @@ impl ScreencraftApp {
                 ui.label("Schlanker Open-Source Screen-Recorder in Rust mit HEVC/H.265, NVENC & AV1 Kompression.");
                 ui.add_space(8.0);
                 ui.label(RichText::new("Lizenz: MIT").color(TEXT_MUTED));
-                ui.label(RichText::new("Capture: xcap • UI: eframe/egui • Encoding: FFmpeg").color(TEXT_MUTED));
+                ui.label(RichText::new("Capture: xcap & FFmpeg DirectShow • UI: eframe/egui (wgpu)").color(TEXT_MUTED));
             });
     }
 
-    fn render_trim_modal(&mut self, ctx: &egui::Context) {
-        if !self.trim_modal.open {
-            return;
-        }
-        let mut open = self.trim_modal.open;
-        let mut execute_trim = false;
-        let mut pick_file = false;
+    fn render_modals(&mut self, ctx: &egui::Context) {
+        // 1. Screencut Modal
+        if self.trim_modal.open {
+            let mut open = self.trim_modal.open;
+            let mut execute_trim = false;
+            let mut pick_file = false;
 
-        egui::Window::new("Screencut – Verlustfreier Schnitt")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(390.0)
-            .show(ctx, |ui| {
-                ui.label(
-                    RichText::new("Schneidet MP4-Aufnahmen verlustfrei per FFmpeg (-c copy).")
-                        .size(12.0)
-                        .color(TEXT_MUTED),
-                );
-                ui.add_space(8.0);
-
-                let file_text = self
-                    .trim_modal
-                    .target_path
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "Keine Videodatei gewählt".into());
-
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(file_text).size(12.0));
-                    if ui.button("Datei wählen...").clicked() {
-                        pick_file = true;
-                    }
-                });
-
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label("Start (Sek.):");
-                    ui.add(
-                        egui::DragValue::new(&mut self.trim_modal.start_sec)
-                            .speed(0.2)
-                            .range(0.0..=86_400.0),
+            egui::Window::new("Screencut – Verlustfreier Schnitt")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(390.0)
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new("Schneidet MP4-Aufnahmen verlustfrei per FFmpeg (-c copy).")
+                            .size(12.0)
+                            .color(TEXT_MUTED),
                     );
+                    ui.add_space(8.0);
+
+                    let file_text = self
+                        .trim_modal
+                        .target_path
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "Keine Videodatei gewählt".into());
+
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(file_text).size(12.0));
+                        if ui.button("Datei wählen...").clicked() {
+                            pick_file = true;
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Start (Sek.):");
+                        ui.add(
+                            egui::DragValue::new(&mut self.trim_modal.start_sec)
+                                .speed(0.2)
+                                .range(0.0..=86_400.0),
+                        );
+                        ui.add_space(12.0);
+                        ui.label("Ende (Sek.):");
+                        ui.add(
+                            egui::DragValue::new(&mut self.trim_modal.end_sec)
+                                .speed(0.2)
+                                .range(0.1..=86_400.0),
+                        );
+                    });
+
                     ui.add_space(12.0);
-                    ui.label("Ende (Sek.):");
-                    ui.add(
-                        egui::DragValue::new(&mut self.trim_modal.end_sec)
-                            .speed(0.2)
-                            .range(0.1..=86_400.0),
-                    );
+                    ui.horizontal(|ui| {
+                        let can_run = self.trim_modal.target_path.is_some();
+                        if ui
+                            .add_enabled(can_run, egui::Button::new("✂ Verlustfrei schneiden"))
+                            .clicked()
+                        {
+                            execute_trim = true;
+                        }
+                        if ui.button("Schließen").clicked() {
+                            self.trim_modal.open = false;
+                        }
+                    });
                 });
 
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    let can_run = self.trim_modal.target_path.is_some();
-                    if ui
-                        .add_enabled(can_run, egui::Button::new("✂ Verlustfrei schneiden"))
-                        .clicked()
-                    {
-                        execute_trim = true;
+            if !open {
+                self.trim_modal.open = false;
+            }
+            if pick_file {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_directory(&self.output_dir)
+                    .add_filter("Video", &["mp4", "mkv", "webm", "mov"])
+                    .pick_file()
+                {
+                    self.trim_modal.target_path = Some(path);
+                }
+            }
+            if execute_trim {
+                if let Some(path) = self.trim_modal.target_path.clone() {
+                    match lossless_trim_video(
+                        &path,
+                        self.trim_modal.start_sec,
+                        self.trim_modal.end_sec,
+                    ) {
+                        Ok(out) => {
+                            self.refresh_entries();
+                            self.trim_modal.open = false;
+                            self.set_status(
+                                format!("Geschnitten gespeichert: {}", display_name(&out)),
+                                false,
+                            );
+                        }
+                        Err(err) => self.set_status(err, true),
                     }
-                    if ui.button("Schließen").clicked() {
-                        self.trim_modal.open = false;
-                    }
-                });
-            });
-
-        if !open {
-            self.trim_modal.open = false;
-        }
-
-        if pick_file {
-            if let Some(path) = rfd::FileDialog::new()
-                .set_directory(&self.output_dir)
-                .add_filter("Video", &["mp4", "mkv", "webm", "mov"])
-                .pick_file()
-            {
-                self.trim_modal.target_path = Some(path);
+                }
             }
         }
 
-        if execute_trim {
-            if let Some(path) = self.trim_modal.target_path.clone() {
-                match lossless_trim_video(
-                    &path,
-                    self.trim_modal.start_sec,
-                    self.trim_modal.end_sec,
-                ) {
-                    Ok(out) => {
-                        self.refresh_entries();
-                        self.trim_modal.open = false;
-                        self.set_status(
-                            format!("Geschnitten gespeichert: {}", display_name(&out)),
-                            false,
-                        );
+        // 2. Rechteck-Bereich Modal
+        if self.show_region_modal {
+            let mut open = self.show_region_modal;
+            let mon = self.monitors.get(self.selected_monitor).cloned();
+            let max_w = mon.as_ref().map(|m| m.width).unwrap_or(1920);
+            let max_h = mon.as_ref().map(|m| m.height).unwrap_or(1080);
+
+            egui::Window::new("Rechteck-Aufnahmebereich")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(350.0)
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new(format!("Monitor-Auflösung: {max_w}x{max_h}"))
+                            .size(12.0)
+                            .color(TEXT_MUTED),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("1280×720").clicked() {
+                            self.region.width = 1280.min(max_w);
+                            self.region.height = 720.min(max_h);
+                        }
+                        if ui.button("1920×1080").clicked() {
+                            self.region.width = 1920.min(max_w);
+                            self.region.height = 1080.min(max_h);
+                        }
+                        if ui.button("Zentrieren").clicked() {
+                            self.region.x = max_w.saturating_sub(self.region.width) / 2;
+                            self.region.y = max_h.saturating_sub(self.region.height) / 2;
+                        }
+                    });
+                    ui.add_space(6.0);
+                    egui::Grid::new("region_grid").num_columns(2).show(ui, |ui| {
+                        ui.label("X-Offset:");
+                        ui.add(egui::DragValue::new(&mut self.region.x).range(0..=max_w.saturating_sub(2)));
+                        ui.end_row();
+                        ui.label("Y-Offset:");
+                        ui.add(egui::DragValue::new(&mut self.region.y).range(0..=max_h.saturating_sub(2)));
+                        ui.end_row();
+                        ui.label("Breite:");
+                        ui.add(egui::DragValue::new(&mut self.region.width).range(64..=max_w));
+                        ui.end_row();
+                        ui.label("Höhe:");
+                        ui.add(egui::DragValue::new(&mut self.region.height).range(64..=max_h));
+                        ui.end_row();
+                    });
+                    ui.add_space(8.0);
+                    if ui.button("Übernehmen").clicked() {
+                        self.capture_mode = CaptureMode::ScreenRegion(self.region);
+                        self.show_region_modal = false;
                     }
-                    Err(err) => self.set_status(err, true),
-                }
+                });
+            if !open {
+                self.show_region_modal = false;
+            }
+        }
+
+        // 3. Text-Overlay Modal
+        if self.show_overlay_popup {
+            let mut open = self.show_overlay_popup;
+            egui::Window::new("Text-Overlay (Wasserzeichen)")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(320.0)
+                .show(ctx, |ui| {
+                    ui.checkbox(&mut self.text_overlay_enabled, "Text unten links einblenden");
+                    ui.add_space(6.0);
+                    ui.text_edit_singleline(&mut self.overlay_text);
+                    ui.add_space(8.0);
+                    if ui.button("Fertig").clicked() {
+                        self.show_overlay_popup = false;
+                    }
+                });
+            if !open {
+                self.show_overlay_popup = false;
+            }
+        }
+
+        // 4. Auto-Stopp Timer Modal
+        if self.show_timer_modal {
+            let mut open = self.show_timer_modal;
+            egui::Window::new("Aufnahme-Timer (Auto-Stopp)")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(300.0)
+                .show(ctx, |ui| {
+                    ui.checkbox(&mut self.auto_stop_enabled, "Timer aktivieren");
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Stoppen nach (Sek.):");
+                        ui.add(
+                            egui::DragValue::new(&mut self.auto_stop_seconds)
+                                .speed(5.0)
+                                .range(5..=86_400),
+                        );
+                    });
+                    ui.add_space(8.0);
+                    if ui.button("OK").clicked() {
+                        self.show_timer_modal = false;
+                    }
+                });
+            if !open {
+                self.show_timer_modal = false;
             }
         }
     }
@@ -1288,8 +2067,16 @@ impl ScreencraftApp {
 
 impl eframe::App for ScreencraftApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.session.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(100));
+        self.handle_shortcuts(ctx);
+
+        if let Some(session) = self.session.as_ref() {
+            if self.auto_stop_enabled
+                && session.elapsed().as_secs() >= self.auto_stop_seconds
+            {
+                self.toggle_recording();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
         }
 
         self.render_header_bar(ctx);
@@ -1302,7 +2089,7 @@ impl eframe::App for ScreencraftApp {
             .frame(
                 Frame::default()
                     .fill(BG_PANEL)
-                    .inner_margin(Margin::same(14)),
+                    .inner_margin(Margin::same(12)),
             )
             .show(ctx, |ui| match self.page {
                 SidebarPage::Start => self.render_start_page(ui),
@@ -1312,7 +2099,7 @@ impl eframe::App for ScreencraftApp {
                 SidebarPage::Ueber => self.render_about_page(ui),
             });
 
-        self.render_trim_modal(ctx);
+        self.render_modals(ctx);
     }
 }
 
@@ -1323,7 +2110,7 @@ fn apply_dark_theme(ctx: &egui::Context) {
     visuals.extreme_bg_color = Color32::from_rgb(22, 25, 30);
     visuals.widgets.noninteractive.bg_fill = BG_CARD;
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(52, 59, 70);
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(50, 56, 66);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
     visuals.widgets.hovered.bg_fill = BG_HOVER;
     visuals.widgets.active.bg_fill = ACCENT_BLUE;
@@ -1365,7 +2152,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([720.0, 560.0])
+            .with_inner_size([700.0, 590.0])
             .with_min_inner_size([640.0, 480.0])
             .with_title("Screencraft"),
         ..Default::default()

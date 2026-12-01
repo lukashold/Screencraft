@@ -10,6 +10,10 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug)]
 pub struct MonitorInfo {
     pub index: usize,
+    pub width: u32,
+    pub height: u32,
+    pub x: i32,
+    pub y: i32,
     pub banner_text: String,
 }
 
@@ -33,7 +37,7 @@ impl VideoCodec {
         match self {
             Self::HevcCpu => "H.265 / HEVC (libx265 - Sehr kleine Datei)",
             Self::HevcNvenc => "H.265 / HEVC (NVIDIA NVENC Hardware)",
-            Self::Av1Cpu => "AV1 (libsvtav1 - Maximale Kompression)",
+            Self::Av1Cpu => "AV1 (libsvtav1 / libaom - Maximale Kompression)",
             Self::H264Cpu => "H.264 / AVC (libx264 - Hohe Kompatibilität)",
         }
     }
@@ -42,7 +46,7 @@ impl VideoCodec {
         match self {
             Self::HevcCpu => "HEVC (x265)",
             Self::HevcNvenc => "HEVC (NVENC)",
-            Self::Av1Cpu => "AV1 (SVT)",
+            Self::Av1Cpu => "AV1",
             Self::H264Cpu => "H.264 (x264)",
         }
     }
@@ -75,6 +79,28 @@ impl ShotFormat {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RegionRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CaptureMode {
+    ScreenFullscreen,
+    ScreenRegion(RegionRect),
+    Device,
+    GamePreset,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DshowDevices {
+    pub video_devices: Vec<String>,
+    pub audio_devices: Vec<String>,
+}
+
 #[derive(Clone)]
 pub struct RecordConfig {
     pub monitor_index: usize,
@@ -82,11 +108,16 @@ pub struct RecordConfig {
     pub fps: u32,
     pub crf: u32,
     pub codec: VideoCodec,
+    pub capture_mode: CaptureMode,
+    pub audio_device: Option<String>,
+    pub video_device: Option<String>,
+    pub overlay_text: Option<String>,
 }
 
 pub struct RecordingSession {
     stop_flag: Arc<AtomicBool>,
     pause_flag: Arc<AtomicBool>,
+    pub supports_pause: bool,
     start_instant: Instant,
     paused_total: Duration,
     pause_started: Option<Instant>,
@@ -96,6 +127,9 @@ pub struct RecordingSession {
 
 impl RecordingSession {
     pub fn toggle_pause(&mut self) {
+        if !self.supports_pause {
+            return;
+        }
         if let Some(p_start) = self.pause_started.take() {
             self.paused_total += p_start.elapsed();
             self.pause_flag.store(false, Ordering::SeqCst);
@@ -135,6 +169,10 @@ pub fn detect_monitors() -> Vec<MonitorInfo> {
     let Ok(monitors) = xcap::Monitor::all() else {
         return vec![MonitorInfo {
             index: 0,
+            width: 1920,
+            height: 1080,
+            x: 0,
+            y: 0,
             banner_text: "1920x1080 - (0, 0), (1920, 1080) - Bildschirm 1".into(),
         }];
     };
@@ -149,6 +187,10 @@ pub fn detect_monitors() -> Vec<MonitorInfo> {
             let y = m.y().unwrap_or(0);
             MonitorInfo {
                 index: idx,
+                width: w,
+                height: h,
+                x,
+                y,
                 banner_text: format!(
                     "{}x{} - ({}, {}), ({}, {}) - Bildschirm {}",
                     w,
@@ -166,11 +208,47 @@ pub fn detect_monitors() -> Vec<MonitorInfo> {
     if list.is_empty() {
         vec![MonitorInfo {
             index: 0,
+            width: 1920,
+            height: 1080,
+            x: 0,
+            y: 0,
             banner_text: "1920x1080 - (0, 0), (1920, 1080) - Bildschirm 1".into(),
         }]
     } else {
         list
     }
+}
+
+pub fn detect_dshow_devices() -> DshowDevices {
+    let mut devices = DshowDevices::default();
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        hide_console_window(&mut cmd);
+
+        if let Ok(out) = cmd.output() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            for line in stderr.lines() {
+                if line.contains("Alternative name") {
+                    continue;
+                }
+                if let Some(first_q) = line.find('"') {
+                    if let Some(rel_end) = line[first_q + 1..].find('"') {
+                        let name = line[first_q + 1..first_q + 1 + rel_end].to_string();
+                        if line.contains("(video)") {
+                            devices.video_devices.push(name);
+                        } else if line.contains("(audio)") {
+                            devices.audio_devices.push(name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    devices
 }
 
 pub fn ffmpeg_available() -> bool {
@@ -212,6 +290,15 @@ pub fn take_screenshot(
     output_dir: &Path,
     format: ShotFormat,
 ) -> Result<PathBuf, String> {
+    take_screenshot_area(monitor_index, output_dir, format, None)
+}
+
+pub fn take_screenshot_area(
+    monitor_index: usize,
+    output_dir: &Path,
+    format: ShotFormat,
+    region: Option<RegionRect>,
+) -> Result<PathBuf, String> {
     std::fs::create_dir_all(output_dir).map_err(|e| e.to_string())?;
     let monitors = xcap::Monitor::all().map_err(|e| e.to_string())?;
     let monitor = monitors
@@ -226,8 +313,139 @@ pub fn take_screenshot(
         format.ext()
     );
     let out_path = output_dir.join(filename);
-    image.save(&out_path).map_err(|e| e.to_string())?;
+
+    if let Some(reg) = region {
+        let img_w = image.width();
+        let img_h = image.height();
+        let x = reg.x.min(img_w.saturating_sub(2));
+        let y = reg.y.min(img_h.saturating_sub(2));
+        let w = reg.width.max(2).min(img_w.saturating_sub(x));
+        let h = reg.height.max(2).min(img_h.saturating_sub(y));
+        let cropped = xcap::image::imageops::crop_imm(&image, x, y, w, h).to_image();
+        cropped.save(&out_path).map_err(|e| e.to_string())?;
+    } else {
+        image.save(&out_path).map_err(|e| e.to_string())?;
+    }
     Ok(out_path)
+}
+
+fn push_codec_args(cmd: &mut Command, codec: VideoCodec, crf: u32) {
+    let crf_arg = crf.to_string();
+    match codec {
+        VideoCodec::HevcCpu => {
+            cmd.args([
+                "-c:v", "libx265", "-crf", &crf_arg, "-preset", "veryfast", "-pix_fmt",
+                "yuv420p", "-tag:v", "hvc1",
+            ]);
+        }
+        VideoCodec::HevcNvenc => {
+            cmd.args([
+                "-c:v",
+                "hevc_nvenc",
+                "-rc",
+                "vbr",
+                "-cq",
+                &crf_arg,
+                "-preset",
+                "p4",
+                "-pix_fmt",
+                "yuv420p",
+                "-tag:v",
+                "hvc1",
+            ]);
+        }
+        VideoCodec::Av1Cpu => {
+            let av1_crf = (crf + 4).min(50).to_string();
+            if ffmpeg_has_encoder("libsvtav1") {
+                cmd.args([
+                    "-c:v",
+                    "libsvtav1",
+                    "-crf",
+                    &av1_crf,
+                    "-preset",
+                    "8",
+                    "-pix_fmt",
+                    "yuv420p",
+                ]);
+            } else {
+                cmd.args([
+                    "-c:v",
+                    "libaom-av1",
+                    "-crf",
+                    &av1_crf,
+                    "-cpu-used",
+                    "8",
+                    "-row-mt",
+                    "1",
+                    "-pix_fmt",
+                    "yuv420p",
+                ]);
+            }
+        }
+        VideoCodec::H264Cpu => {
+            cmd.args([
+                "-c:v", "libx264", "-crf", &crf_arg, "-preset", "veryfast", "-pix_fmt",
+                "yuv420p",
+            ]);
+        }
+    }
+}
+
+fn build_video_filter(
+    frame_w: u32,
+    frame_h: u32,
+    region: Option<RegionRect>,
+    overlay_text: Option<&str>,
+) -> String {
+    let mut filters = Vec::new();
+    if let Some(reg) = region {
+        let x = reg.x.min(frame_w.saturating_sub(2));
+        let y = reg.y.min(frame_h.saturating_sub(2));
+        let w = reg.width.max(2).min(frame_w.saturating_sub(x));
+        let h = reg.height.max(2).min(frame_h.saturating_sub(y));
+        filters.push(format!("crop={w}:{h}:{x}:{y}"));
+    }
+    filters.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string());
+
+    if let Some(raw) = overlay_text {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let escaped = trimmed
+                .replace('\\', "\\\\")
+                .replace(':', "\\:")
+                .replace('\'', "\\'");
+            filters.push(format!(
+                "drawtext=text='{escaped}':fontcolor=white:fontsize=24:box=1:boxcolor=black@0.5:boxborderw=6:x=20:y=h-th-20"
+            ));
+        }
+    }
+    filters.join(",")
+}
+
+fn collect_ffmpeg_error(
+    status: std::process::ExitStatus,
+    stderr_reader: Option<JoinHandle<String>>,
+) -> Result<(), String> {
+    let stderr_output = stderr_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if status.success() {
+        return Ok(());
+    }
+    let tail = stderr_output
+        .lines()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join(" | ");
+    Err(if tail.is_empty() {
+        "FFmpeg hat die Kodierung mit einem Fehler beendet.".into()
+    } else {
+        format!("FFmpeg-Fehler: {tail}")
+    })
 }
 
 pub fn start_recording(config: RecordConfig) -> Result<RecordingSession, String> {
@@ -251,6 +469,79 @@ pub fn start_recording(config: RecordConfig) -> Result<RecordingSession, String>
     let stop_clone = Arc::clone(&stop_flag);
     let pause_clone = Arc::clone(&pause_flag);
 
+    if config.capture_mode == CaptureMode::Device {
+        let video_dev = config
+            .video_device
+            .clone()
+            .ok_or_else(|| "Kein HDMI-/Webcam-Gerät ausgewählt.".to_string())?;
+
+        let worker = thread::spawn(move || -> Result<(), String> {
+            let mut cmd = Command::new("ffmpeg");
+            hide_console_window(&mut cmd);
+
+            let input_spec = if let Some(ref audio_dev) = config.audio_device {
+                format!("video={video_dev}:audio={audio_dev}")
+            } else {
+                format!("video={video_dev}")
+            };
+
+            let fps_arg = config.fps.to_string();
+            let vf = build_video_filter(1920, 1080, None, config.overlay_text.as_deref());
+
+            cmd.args(["-y", "-f", "dshow", "-framerate", &fps_arg, "-i", &input_spec])
+                .args(["-vf", &vf]);
+            push_codec_args(&mut cmd, config.codec, config.crf);
+            if config.audio_device.is_some() {
+                cmd.args(["-c:a", "aac", "-b:a", "128k"]);
+            }
+            cmd.args(["-movflags", "+faststart"])
+                .arg(&thread_out_path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("FFmpeg-Geräteaufnahme fehlgeschlagen: {e}"))?;
+            let stderr_reader = child.stderr.take().map(|mut err_pipe| {
+                thread::spawn(move || {
+                    let mut buf = String::new();
+                    let _ = err_pipe.read_to_string(&mut buf);
+                    buf
+                })
+            });
+            let mut stdin = child.stdin.take();
+
+            while !stop_clone.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(50));
+            }
+            if let Some(ref mut s) = stdin {
+                let _ = s.write_all(b"q\n");
+                let _ = s.flush();
+            }
+            drop(stdin);
+            let status = child.wait().map_err(|e| e.to_string())?;
+            collect_ffmpeg_error(status, stderr_reader)
+        });
+
+        return Ok(RecordingSession {
+            stop_flag,
+            pause_flag,
+            supports_pause: false,
+            start_instant: Instant::now(),
+            paused_total: Duration::ZERO,
+            pause_started: None,
+            output_path,
+            worker: Some(worker),
+        });
+    }
+
+    let has_audio = config.audio_device.is_some();
+    let region = match config.capture_mode {
+        CaptureMode::ScreenRegion(r) => Some(r),
+        _ => None,
+    };
+
     let worker = thread::spawn(move || -> Result<(), String> {
         let monitors = xcap::Monitor::all().map_err(|e| e.to_string())?;
         let monitor = monitors
@@ -264,7 +555,7 @@ pub fn start_recording(config: RecordConfig) -> Result<RecordingSession, String>
         let height = first_frame.height();
         let size_arg = format!("{}x{}", width, height);
         let fps_arg = config.fps.to_string();
-        let crf_arg = config.crf.to_string();
+        let vf = build_video_filter(width, height, region, config.overlay_text.as_deref());
 
         let mut cmd = Command::new("ffmpeg");
         hide_console_window(&mut cmd);
@@ -281,68 +572,16 @@ pub fn start_recording(config: RecordConfig) -> Result<RecordingSession, String>
             &fps_arg,
             "-i",
             "pipe:0",
-            // Sorgt für durch 2 teilbare Dimensionen (Pflicht für yuv420p)
-            "-vf",
-            "scale=trunc(iw/2)*2:trunc(ih/2)*2",
         ]);
 
-        match config.codec {
-            VideoCodec::HevcCpu => {
-                cmd.args([
-                    "-c:v", "libx265", "-crf", &crf_arg, "-preset", "veryfast", "-pix_fmt",
-                    "yuv420p", "-tag:v", "hvc1",
-                ]);
-            }
-            VideoCodec::HevcNvenc => {
-                cmd.args([
-                    "-c:v",
-                    "hevc_nvenc",
-                    "-rc",
-                    "vbr",
-                    "-cq",
-                    &crf_arg,
-                    "-preset",
-                    "p4",
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-tag:v",
-                    "hvc1",
-                ]);
-            }
-            VideoCodec::Av1Cpu => {
-                let av1_crf = (config.crf + 4).min(50).to_string();
-                if ffmpeg_has_encoder("libsvtav1") {
-                    cmd.args([
-                        "-c:v",
-                        "libsvtav1",
-                        "-crf",
-                        &av1_crf,
-                        "-preset",
-                        "8",
-                        "-pix_fmt",
-                        "yuv420p",
-                    ]);
-                } else {
-                    cmd.args([
-                        "-c:v",
-                        "libaom-av1",
-                        "-crf",
-                        &av1_crf,
-                        "-cpu-used",
-                        "8",
-                        "-row-mt",
-                        "1",
-                        "-pix_fmt",
-                        "yuv420p",
-                    ]);
-                }
-            }
-            VideoCodec::H264Cpu => {
-                cmd.args([
-                    "-c:v", "libx264", "-crf", &crf_arg, "-preset", "veryfast", "-pix_fmt",
-                    "yuv420p",
-                ]);
-            }
+        if let Some(ref audio_dev) = config.audio_device {
+            cmd.args(["-f", "dshow", "-i", &format!("audio={audio_dev}")]);
+        }
+
+        cmd.args(["-vf", &vf]);
+        push_codec_args(&mut cmd, config.codec, config.crf);
+        if config.audio_device.is_some() {
+            cmd.args(["-c:a", "aac", "-b:a", "128k", "-shortest"]);
         }
 
         cmd.args(["-movflags", "+faststart"])
@@ -368,14 +607,16 @@ pub fn start_recording(config: RecordConfig) -> Result<RecordingSession, String>
             .take()
             .ok_or_else(|| "FFmpeg-Stdin konnte nicht geöffnet werden.".to_string())?;
 
-        stdin
-            .write_all(first_frame.as_raw())
-            .map_err(|e| e.to_string())?;
+        let mut last_raw = first_frame.into_raw();
+        stdin.write_all(&last_raw).map_err(|e| e.to_string())?;
+        let mut frames_written: u64 = 1;
 
-        let frame_budget = Duration::from_secs_f64(1.0 / config.fps.max(1) as f64);
+        let fps = config.fps.max(1);
+        let frame_budget = Duration::from_secs_f64(1.0 / fps as f64);
+        let active_start = Instant::now();
 
         while !stop_clone.load(Ordering::SeqCst) {
-            if pause_clone.load(Ordering::SeqCst) {
+            if !has_audio && pause_clone.load(Ordering::SeqCst) {
                 thread::sleep(Duration::from_millis(50));
                 continue;
             }
@@ -383,9 +624,23 @@ pub fn start_recording(config: RecordConfig) -> Result<RecordingSession, String>
             let tick = Instant::now();
             if let Ok(frame) = monitor.capture_image() {
                 if frame.width() == width && frame.height() == height {
-                    if stdin.write_all(frame.as_raw()).is_err() {
+                    last_raw = frame.into_raw();
+                }
+            }
+
+            if stdin.write_all(&last_raw).is_err() {
+                break;
+            }
+            frames_written += 1;
+
+            // Bei aktiver Audio-Aufnahme ggf. fehlende Frames auffüllen, damit Bild & Ton synchron bleiben
+            if has_audio {
+                let target_frames = (active_start.elapsed().as_secs_f64() * fps as f64).floor() as u64;
+                while frames_written < target_frames && !stop_clone.load(Ordering::SeqCst) {
+                    if stdin.write_all(&last_raw).is_err() {
                         break;
                     }
+                    frames_written += 1;
                 }
             }
 
@@ -398,32 +653,88 @@ pub fn start_recording(config: RecordConfig) -> Result<RecordingSession, String>
         // Schließt die Pipe sauber, damit FFmpeg den MP4-Header finalisiert
         drop(stdin);
         let status = child.wait().map_err(|e| e.to_string())?;
-        let stderr_output = stderr_reader
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
-
-        if !status.success() {
-            let tail = stderr_output
-                .lines()
-                .rev()
-                .take(4)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect::<Vec<_>>()
-                .join(" | ");
-            return Err(if tail.is_empty() {
-                "FFmpeg hat die Kodierung mit einem Fehler beendet.".into()
-            } else {
-                format!("FFmpeg-Fehler: {tail}")
-            });
-        }
-        Ok(())
+        collect_ffmpeg_error(status, stderr_reader)
     });
 
     Ok(RecordingSession {
         stop_flag,
         pause_flag,
+        supports_pause: !has_audio,
+        start_instant: Instant::now(),
+        paused_total: Duration::ZERO,
+        pause_started: None,
+        output_path,
+        worker: Some(worker),
+    })
+}
+
+pub fn start_audio_recording(output_dir: &Path, audio_device: &str) -> Result<RecordingSession, String> {
+    if !ffmpeg_available() {
+        return Err(
+            "FFmpeg wurde nicht gefunden! Bitte installiere es per: winget install Gyan.FFmpeg"
+                .into(),
+        );
+    }
+    std::fs::create_dir_all(output_dir).map_err(|e| e.to_string())?;
+    let filename = format!(
+        "screencraft {}.m4a",
+        Local::now().format("%Y-%m-%d %H-%M-%S-%3f")
+    );
+    let output_path = output_dir.join(filename);
+    let thread_out_path = output_path.clone();
+    let dev = audio_device.to_string();
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let pause_flag = Arc::new(AtomicBool::new(false));
+    let stop_clone = Arc::clone(&stop_flag);
+
+    let worker = thread::spawn(move || -> Result<(), String> {
+        let mut cmd = Command::new("ffmpeg");
+        hide_console_window(&mut cmd);
+        cmd.args([
+            "-y",
+            "-f",
+            "dshow",
+            "-i",
+            &format!("audio={dev}"),
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+        ])
+        .arg(&thread_out_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Audio-Aufnahme fehlgeschlagen: {e}"))?;
+        let stderr_reader = child.stderr.take().map(|mut err_pipe| {
+            thread::spawn(move || {
+                let mut buf = String::new();
+                let _ = err_pipe.read_to_string(&mut buf);
+                buf
+            })
+        });
+        let mut stdin = child.stdin.take();
+
+        while !stop_clone.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(50));
+        }
+        if let Some(ref mut s) = stdin {
+            let _ = s.write_all(b"q\n");
+            let _ = s.flush();
+        }
+        drop(stdin);
+        let status = child.wait().map_err(|e| e.to_string())?;
+        collect_ffmpeg_error(status, stderr_reader)
+    });
+
+    Ok(RecordingSession {
+        stop_flag,
+        pause_flag,
+        supports_pause: false,
         start_instant: Instant::now(),
         paused_total: Duration::ZERO,
         pause_started: None,
@@ -487,6 +798,24 @@ mod tests {
     }
 
     #[test]
+    fn video_filter_builds_crop_and_drawtext() {
+        let vf = build_video_filter(
+            1920,
+            1200,
+            Some(RegionRect {
+                x: 100,
+                y: 50,
+                width: 1280,
+                height: 720,
+            }),
+            Some("Test: 'Demo'"),
+        );
+        assert!(vf.contains("crop=1280:720:100:50"));
+        assert!(vf.contains("scale=trunc(iw/2)*2:trunc(ih/2)*2"));
+        assert!(vf.contains("drawtext="));
+    }
+
+    #[test]
     #[ignore = "Erfordert eine interaktive Desktop-Session (nicht headless/CI-tauglich)"]
     fn screenshot_and_hevc_recording_work() {
         let tmp = std::env::temp_dir().join("screencraft_smoke_test");
@@ -502,6 +831,10 @@ mod tests {
             fps: 15,
             crf: 26,
             codec: VideoCodec::HevcCpu,
+            capture_mode: CaptureMode::ScreenFullscreen,
+            audio_device: None,
+            video_device: None,
+            overlay_text: None,
         })
         .expect("recording start failed");
 
@@ -510,7 +843,11 @@ mod tests {
         assert!(video.exists());
         let size = std::fs::metadata(&video).unwrap().len();
         assert!(size > 0);
-        println!("Smoke test: shot={}B, video={}B", std::fs::metadata(&shot).unwrap().len(), size);
+        println!(
+            "Smoke test: shot={}B, video={}B",
+            std::fs::metadata(&shot).unwrap().len(),
+            size
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
