@@ -1,4 +1,6 @@
 /target
+/dist
+*.nupkg
 Cargo.lock
 *.mp4
 *.mkv
