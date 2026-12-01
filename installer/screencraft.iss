@@ -1,9 +1,19 @@
-; Inno Setup 6 Script für Screencraft
+; Inno Setup 6 Script für Screencraft (Windows x64 & ARM64)
+; Aufruf-Beispiele:
+;   ISCC.exe /DMyArch=x64 /DMyExePath=..\target\x86_64-pc-windows-msvc\release\screencraft.exe installer\screencraft.iss
+;   ISCC.exe /DMyArch=arm64 /DMyExePath=..\target\aarch64-pc-windows-msvc\release\screencraft.exe installer\screencraft.iss
+
 #define MyAppName "Screencraft"
 #define MyAppVersion "0.1.0"
 #define MyAppPublisher "lukashold"
 #define MyAppURL "https://github.com/lukashold/Screencraft"
 #define MyAppExeName "screencraft.exe"
+#ifndef MyArch
+  #define MyArch "x64"
+#endif
+#ifndef MyExePath
+  #define MyExePath "..\target\release\screencraft.exe"
+#endif
 
 [Setup]
 AppId={{8F3B5F2A-7E8A-4D2B-9E31-5B9B8E1A0C7D}
@@ -18,8 +28,15 @@ DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
+#if MyArch == "arm64"
+ArchitecturesAllowed=arm64
+ArchitecturesInstallIn64BitMode=arm64
+#else
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+#endif
 OutputDir=..\dist
-OutputBaseFilename=Screencraft-Setup-{#MyAppVersion}
+OutputBaseFilename=Screencraft-Setup-{#MyAppVersion}-{#MyArch}
 SetupIconFile=..\assets\screencraft.ico
 Compression=lzma2/max
 SolidCompression=yes
@@ -36,7 +53,7 @@ Name: "spanish"; MessagesFile: "compiler:Languages\Spanish.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#MyExePath}"; DestDir: "{app}"; DestName: "{#MyAppExeName}"; Flags: ignoreversion
 Source: "..\assets\screencraft.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 

@@ -1,4 +1,4 @@
-name: Build & Package Screencraft (Windows, macOS, Linux)
+name: Build & Package Screencraft (Windows x64 & ARM64, macOS, Linux)
 
 on:
   push:
@@ -10,36 +10,46 @@ on:
 
 jobs:
   build-windows:
-    name: Windows (x64 + Inno Setup Installer)
+    name: Windows (${{ matrix.arch }} + Inno Setup Installer)
     runs-on: windows-latest
+    strategy:
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-pc-windows-msvc
+          - arch: arm64
+            target: aarch64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: windows-cargo-${{ hashFiles('**/Cargo.toml') }}
-      - name: Build Release Binary
-        run: cargo build --release --verbose
-      - name: Build Inno Setup Installer
+          key: windows-${{ matrix.arch }}-cargo-${{ hashFiles('**/Cargo.toml') }}
+      - name: Build Release Binary (${{ matrix.target }})
+        run: cargo build --release --target ${{ matrix.target }} --verbose
+      - name: Build Inno Setup Installer (${{ matrix.arch }})
         shell: pwsh
         run: |
-          if (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") {
-            & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\screencraft.iss
-          } else {
+          if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
             choco install innosetup -y
-            & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\screencraft.iss
           }
-      - name: Upload Windows Binary & Installer
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" `
+            "/DMyArch=${{ matrix.arch }}" `
+            "/DMyExePath=..\target\${{ matrix.target }}\release\screencraft.exe" `
+            installer\screencraft.iss
+      - name: Upload Windows Binary & Installer (${{ matrix.arch }})
         uses: actions/upload-artifact@v4
         with:
-          name: screencraft-windows-x64
+          name: screencraft-windows-${{ matrix.arch }}
           path: |
-            target/release/screencraft.exe
-            dist/Screencraft-Setup-*.exe
+            target/${{ matrix.target }}/release/screencraft.exe
+            dist/Screencraft-Setup-*-${{ matrix.arch }}.exe
 
   build-macos:
     name: macOS (${{ matrix.target }})

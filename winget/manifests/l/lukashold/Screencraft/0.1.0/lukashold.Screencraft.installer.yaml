@@ -1,5 +1,5 @@
 # Created for submission to microsoft/winget-pkgs
-# Hinweis: Nach dem ersten GitHub Release (v0.1.0) den echten InstallerSha256-Hash eintragen.
+# Hinweis: Nach dem ersten GitHub Release (v0.1.0) die echten InstallerSha256-Hashes eintragen.
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
 
 PackageIdentifier: lukashold.Screencraft
@@ -20,7 +20,10 @@ Dependencies:
     - PackageIdentifier: Gyan.FFmpeg
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/lukashold/Screencraft/releases/download/v0.1.0/Screencraft-Setup-0.1.0.exe
-    InstallerSha256: REPLACE_WITH_SHA256_FROM_GITHUB_RELEASE
+    InstallerUrl: https://github.com/lukashold/Screencraft/releases/download/v0.1.0/Screencraft-Setup-0.1.0-x64.exe
+    InstallerSha256: REPLACE_WITH_X64_SHA256_FROM_GITHUB_RELEASE
+  - Architecture: arm64
+    InstallerUrl: https://github.com/lukashold/Screencraft/releases/download/v0.1.0/Screencraft-Setup-0.1.0-arm64.exe
+    InstallerSha256: REPLACE_WITH_ARM64_SHA256_FROM_GITHUB_RELEASE
 ManifestType: installer
 ManifestVersion: 1.6.0
