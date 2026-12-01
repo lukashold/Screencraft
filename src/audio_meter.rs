@@ -10,6 +10,15 @@ pub struct AudioMonitor {
     _mic_stream: Option<Stream>,
     _speaker_stream: Option<Stream>,
     active_mic_name: Option<String>,
+    active_speaker_name: Option<String>,
+}
+
+pub fn list_output_devices() -> Vec<String> {
+    let host = cpal::default_host();
+    let Ok(devs) = host.output_devices() else {
+        return Vec::new();
+    };
+    devs.filter_map(|d| d.name().ok()).collect()
 }
 
 impl AudioMonitor {
@@ -18,7 +27,8 @@ impl AudioMonitor {
         let speaker_level = Arc::new(AtomicU32::new(0));
 
         let (mic_stream, active_mic_name) = open_mic_stream(preferred_mic, Arc::clone(&mic_level));
-        let speaker_stream = open_speaker_loopback_stream(Arc::clone(&speaker_level));
+        let (speaker_stream, active_speaker_name) =
+            open_speaker_loopback_stream(None, Arc::clone(&speaker_level));
 
         Self {
             mic_level,
@@ -26,6 +36,7 @@ impl AudioMonitor {
             _mic_stream: mic_stream,
             _speaker_stream: speaker_stream,
             active_mic_name,
+            active_speaker_name,
         }
     }
 
@@ -38,6 +49,24 @@ impl AudioMonitor {
         let (stream, name) = open_mic_stream(preferred_mic, Arc::clone(&self.mic_level));
         self._mic_stream = stream;
         self.active_mic_name = name;
+    }
+
+    pub fn switch_speaker(&mut self, preferred_speaker: Option<&str>, enabled: bool) {
+        if !enabled {
+            self._speaker_stream = None;
+            self.active_speaker_name = None;
+            self.speaker_level.store(0, Ordering::Relaxed);
+            return;
+        }
+        if self.active_speaker_name.as_deref() == preferred_speaker && self._speaker_stream.is_some() {
+            return;
+        }
+        self._speaker_stream = None;
+        self.speaker_level.store(0, Ordering::Relaxed);
+        let (stream, name) =
+            open_speaker_loopback_stream(preferred_speaker, Arc::clone(&self.speaker_level));
+        self._speaker_stream = stream;
+        self.active_speaker_name = name;
     }
 
     pub fn mic_level(&self) -> f32 {
@@ -165,19 +194,42 @@ fn open_mic_stream(preferred: Option<&str>, level: Arc<AtomicU32>) -> (Option<St
     (stream, name)
 }
 
-fn open_speaker_loopback_stream(level: Arc<AtomicU32>) -> Option<Stream> {
+fn open_speaker_loopback_stream(
+    preferred: Option<&str>,
+    level: Arc<AtomicU32>,
+) -> (Option<Stream>, Option<String>) {
     #[cfg(target_os = "windows")]
     {
         let host = cpal::default_host();
-        let dev = host.default_output_device()?;
-        let supported = dev.default_output_config().ok()?;
+        let device = if let Some(target_name) = preferred {
+            host.output_devices()
+                .ok()
+                .and_then(|mut devs| {
+                    devs.find(|d| {
+                        d.name()
+                            .map(|n| n.eq_ignore_ascii_case(target_name) || n.contains(target_name))
+                            .unwrap_or(false)
+                    })
+                })
+                .or_else(|| host.default_output_device())
+        } else {
+            host.default_output_device()
+        };
+        let Some(dev) = device else {
+            return (None, None);
+        };
+        let name = dev.name().ok();
+        let Ok(supported) = dev.default_output_config() else {
+            return (None, name);
+        };
         let format = supported.sample_format();
         let cfg: cpal::StreamConfig = supported.into();
-        return build_meter_stream(&dev, &cfg, format, level);
+        let stream = build_meter_stream(&dev, &cfg, format, level);
+        return (stream, name);
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = level;
-        None
+        let _ = (preferred, level);
+        (None, None)
     }
 }

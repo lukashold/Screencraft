@@ -38,6 +38,9 @@ mod imp {
     // ColorRef = 0x00BBGGRR
     const TRANSPARENT_KEY: u32 = 0x0001_0101;
     const BANDICAM_RED: u32 = 0x0024_26E4; // RGB(228, 38, 36)
+    const BANDICAM_BLUE: u32 = 0x00A6_744C; // RGB(76, 116, 166)
+    const HEADER_BG: u32 = 0x002D_2520; // RGB(32, 37, 45)
+    const HEADER_H: i32 = 24;
 
     #[repr(C)]
     struct Rect {
@@ -139,11 +142,32 @@ mod imp {
     extern "system" {
         fn CreateSolidBrush(color: u32) -> Hbrush;
         fn DeleteObject(ho: Hgdio) -> i32;
+        fn SetBkMode(hdc: Hdc, mode: i32) -> i32;
+        fn SetTextColor(hdc: Hdc, color: u32) -> u32;
+        fn TextOutW(hdc: Hdc, x: i32, y: i32, lp_string: *const u16, c: i32) -> i32;
     }
+
+    const TRANSPARENT_BK: i32 = 1;
+    const WHITE_TEXT: u32 = 0x00FF_FFFF;
 
     struct SharedState {
         hwnd: usize,
         target: Option<(i32, i32, i32, i32)>,
+        recording: bool,
+        show_header: bool,
+    }
+
+    static OVERLAY_INFO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // Packs: bit 63 = recording, bit 62 = show_header, bits 31..16 = width, bits 15..0 = height
+    fn pack_info(w: i32, h: i32, recording: bool, show_header: bool) -> u64 {
+        let mut v = ((w.clamp(0, 65535) as u64) << 16) | (h.clamp(0, 65535) as u64);
+        if recording {
+            v |= 1 << 63;
+        }
+        if show_header {
+            v |= 1 << 62;
+        }
+        v
     }
 
     unsafe extern "system" fn wnd_proc(
@@ -169,37 +193,73 @@ mod imp {
                 FillRect(hdc, &rc, bg_brush);
                 DeleteObject(bg_brush);
 
-                let border = 4;
-                let red_brush = CreateSolidBrush(BANDICAM_RED);
+                let packed = OVERLAY_INFO.load(std::sync::atomic::Ordering::Relaxed);
+                let is_rec = (packed & (1 << 63)) != 0;
+                let show_header = (packed & (1 << 62)) != 0;
+                let cap_w = ((packed >> 16) & 0xFFFF) as i32;
+                let cap_h = (packed & 0xFFFF) as i32;
+
+                let border_top = if show_header { HEADER_H } else { 0 };
+                if show_header && rc.bottom > HEADER_H {
+                    let hdr = Rect {
+                        left: rc.left,
+                        top: rc.top,
+                        right: rc.right,
+                        bottom: HEADER_H,
+                    };
+                    let hdr_brush = CreateSolidBrush(HEADER_BG);
+                    FillRect(hdc, &hdr, hdr_brush);
+                    DeleteObject(hdr_brush);
+
+                    SetBkMode(hdc, TRANSPARENT_BK);
+                    SetTextColor(hdc, WHITE_TEXT);
+                    let label = format!("  {cap_w}x{cap_h}");
+                    let wide: Vec<u16> = label.encode_utf16().collect();
+                    TextOutW(hdc, 8, 4, wide.as_ptr(), wide.len() as i32);
+
+                    let right_txt = if is_rec { "● REC  " } else { "REC  " };
+                    let rwide: Vec<u16> = right_txt.encode_utf16().collect();
+                    SetTextColor(hdc, if is_rec { BANDICAM_RED } else { WHITE_TEXT });
+                    let rx = (rc.right - 68).max(110);
+                    TextOutW(hdc, rx, 4, rwide.as_ptr(), rwide.len() as i32);
+                }
+
+                let border = 3;
+                let frame_col = if is_rec || !show_header {
+                    BANDICAM_RED
+                } else {
+                    BANDICAM_BLUE
+                };
+                let frame_brush = CreateSolidBrush(frame_col);
                 let top = Rect {
                     left: rc.left,
-                    top: rc.top,
+                    top: border_top,
                     right: rc.right,
-                    bottom: (rc.top + border).min(rc.bottom),
+                    bottom: (border_top + border).min(rc.bottom),
                 };
                 let bottom = Rect {
                     left: rc.left,
-                    top: (rc.bottom - border).max(rc.top),
+                    top: (rc.bottom - border).max(border_top),
                     right: rc.right,
                     bottom: rc.bottom,
                 };
                 let left = Rect {
                     left: rc.left,
-                    top: rc.top,
+                    top: border_top,
                     right: (rc.left + border).min(rc.right),
                     bottom: rc.bottom,
                 };
                 let right = Rect {
                     left: (rc.right - border).max(rc.left),
-                    top: rc.top,
+                    top: border_top,
                     right: rc.right,
                     bottom: rc.bottom,
                 };
-                FillRect(hdc, &top, red_brush);
-                FillRect(hdc, &bottom, red_brush);
-                FillRect(hdc, &left, red_brush);
-                FillRect(hdc, &right, red_brush);
-                DeleteObject(red_brush);
+                FillRect(hdc, &top, frame_brush);
+                FillRect(hdc, &bottom, frame_brush);
+                FillRect(hdc, &left, frame_brush);
+                FillRect(hdc, &right, frame_brush);
+                DeleteObject(frame_brush);
 
                 EndPaint(hwnd, &ps);
                 0
@@ -214,7 +274,7 @@ mod imp {
 
     pub struct BorderOverlay {
         state: Arc<Mutex<SharedState>>,
-        last_rect: Option<(i32, i32, i32, i32)>,
+        last_key: (Option<(i32, i32, i32, i32)>, bool, bool),
         worker: Option<JoinHandle<()>>,
     }
 
@@ -223,6 +283,8 @@ mod imp {
             let state = Arc::new(Mutex::new(SharedState {
                 hwnd: 0,
                 target: None,
+                recording: false,
+                show_header: false,
             }));
             let state_clone = Arc::clone(&state);
 
@@ -285,9 +347,18 @@ mod imp {
                 let mut msg: Msg = std::mem::zeroed();
                 while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
                     if msg.message == WM_USER_UPDATE {
-                        let target = state_clone.lock().ok().and_then(|g| g.target);
-                        if let Some((x, y, w, h)) = target {
-                            SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+                        let snap = state_clone
+                            .lock()
+                            .ok()
+                            .map(|g| (g.target, g.recording, g.show_header));
+                        if let Some((Some((x, y, w, h)), rec, hdr)) = snap {
+                            OVERLAY_INFO.store(
+                                pack_info(w, h, rec, hdr),
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                            let wy = if hdr { (y - HEADER_H).max(0) } else { y };
+                            let wh = if hdr { h + HEADER_H } else { h };
+                            SetWindowPos(hwnd, HWND_TOPMOST, x, wy, w, wh, SWP_NOACTIVATE);
                             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                             InvalidateRect(hwnd, ptr::null(), 1);
                         } else {
@@ -302,18 +373,26 @@ mod imp {
 
             Self {
                 state,
-                last_rect: None,
+                last_key: (None, false, false),
                 worker: Some(worker),
             }
         }
 
-        pub fn set_rect(&mut self, rect: Option<(i32, i32, i32, i32)>) {
-            if self.last_rect == rect {
+        pub fn set_state(
+            &mut self,
+            rect: Option<(i32, i32, i32, i32)>,
+            recording: bool,
+            show_header: bool,
+        ) {
+            let key = (rect, recording, show_header);
+            if self.last_key == key {
                 return;
             }
-            self.last_rect = rect;
+            self.last_key = key;
             if let Ok(mut guard) = self.state.lock() {
                 guard.target = rect;
+                guard.recording = recording;
+                guard.show_header = show_header;
                 if guard.hwnd != 0 {
                     unsafe {
                         PostMessageW(guard.hwnd as Hwnd, WM_USER_UPDATE, 0, 0);
@@ -346,7 +425,13 @@ mod imp {
         pub fn new() -> Self {
             Self
         }
-        pub fn set_rect(&mut self, _rect: Option<(i32, i32, i32, i32)>) {}
+        pub fn set_state(
+            &mut self,
+            _rect: Option<(i32, i32, i32, i32)>,
+            _recording: bool,
+            _show_header: bool,
+        ) {
+        }
     }
 }
 

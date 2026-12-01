@@ -182,6 +182,7 @@ pub struct RecordConfig {
     pub codec: VideoCodec,
     pub capture_mode: CaptureMode,
     pub audio_device: Option<String>,
+    pub audio_volume_pct: u32,
     pub video_device: Option<String>,
     pub webcam_pip: Option<WebcamOverlayConfig>,
     pub overlay_text: Option<String>,
@@ -766,6 +767,10 @@ pub fn start_recording(config: RecordConfig) -> Result<RecordingSession, String>
 
         push_codec_args(&mut cmd, config.codec, config.crf);
         if config.audio_device.is_some() {
+            if config.audio_volume_pct != 100 {
+                let vol = format!("volume={:.2}", config.audio_volume_pct as f32 / 100.0);
+                cmd.args(["-af", &vol]);
+            }
             cmd.args(["-c:a", "aac", "-b:a", "128k", "-shortest"]);
         }
 
@@ -1018,6 +1023,7 @@ mod tests {
             codec: VideoCodec::HevcCpu,
             capture_mode: CaptureMode::ScreenFullscreen,
             audio_device: None,
+            audio_volume_pct: 100,
             video_device: None,
             webcam_pip: None,
             overlay_text: None,
