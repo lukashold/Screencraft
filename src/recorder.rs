@@ -339,6 +339,19 @@ pub fn take_screenshot(
     take_screenshot_area(monitor_index, output_dir, format, None)
 }
 
+/// Nimmt ein Roh-RGBA-Standbild des gewählten Monitors auf (für die interaktive Maus-Bereichsauswahl).
+pub fn capture_monitor_rgba(monitor_index: usize) -> Result<(u32, u32, Vec<u8>), String> {
+    let monitors = xcap::Monitor::all().map_err(|e| e.to_string())?;
+    let monitor = monitors
+        .into_iter()
+        .nth(monitor_index)
+        .ok_or_else(|| "Ausgewählter Monitor nicht gefunden.".to_string())?;
+    let image = monitor.capture_image().map_err(|e| e.to_string())?;
+    let w = image.width();
+    let h = image.height();
+    Ok((w, h, image.into_raw()))
+}
+
 pub fn take_screenshot_area(
     monitor_index: usize,
     output_dir: &Path,

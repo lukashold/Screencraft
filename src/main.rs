@@ -9,9 +9,9 @@ use eframe::egui::{
     ScrollArea, Sense, Stroke, Vec2,
 };
 use recorder::{
-    detect_dshow_devices, detect_monitors, ffmpeg_available, lossless_trim_video,
-    start_audio_recording, start_recording, take_screenshot_area, CaptureMode, DshowDevices,
-    MonitorInfo, RecordConfig, RecordingSession, RegionRect, ShotFormat, VideoCodec,
+    capture_monitor_rgba, detect_dshow_devices, detect_monitors, ffmpeg_available,
+    lossless_trim_video, start_audio_recording, start_recording, take_screenshot_area, CaptureMode,
+    DshowDevices, MonitorInfo, RecordConfig, RecordingSession, RegionRect, ShotFormat, VideoCodec,
     WebcamCorner, WebcamOverlayConfig,
 };
 use std::path::{Path, PathBuf};
@@ -101,6 +101,14 @@ struct TrimModalState {
     end_sec: f64,
 }
 
+struct RegionPickerState {
+    texture: egui::TextureHandle,
+    img_w: u32,
+    img_h: u32,
+    drag_start: Option<egui::Pos2>,
+    drag_current: Option<egui::Pos2>,
+}
+
 struct ScreencraftApp {
     page: SidebarPage,
     start_tab: StartTab,
@@ -124,6 +132,7 @@ struct ScreencraftApp {
     show_region_modal: bool,
     show_timer_modal: bool,
     show_webcam_modal: bool,
+    region_picker: Option<RegionPickerState>,
 
     audio_monitor: AudioMonitor,
 
@@ -222,6 +231,7 @@ impl ScreencraftApp {
             show_region_modal: false,
             show_timer_modal: false,
             show_webcam_modal: false,
+            region_picker: None,
             audio_monitor,
             capture_mode: CaptureMode::ScreenFullscreen,
             region: default_region,
@@ -549,6 +559,207 @@ impl ScreencraftApp {
         self.trim_modal.open = true;
     }
 
+    fn start_region_picker(&mut self, ctx: &egui::Context) {
+        if self.session.is_some() {
+            return;
+        }
+        match capture_monitor_rgba(self.selected_monitor) {
+            Ok((w, h, rgba)) => {
+                let color_img =
+                    egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+                let texture = ctx.load_texture(
+                    "region_picker_bg",
+                    color_img,
+                    egui::TextureOptions::LINEAR,
+                );
+                self.show_region_modal = false;
+                self.region_picker = Some(RegionPickerState {
+                    texture,
+                    img_w: w,
+                    img_h: h,
+                    drag_start: None,
+                    drag_current: None,
+                });
+                ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+            }
+            Err(err) => {
+                self.set_status(format!("Bereichsauswahl fehlgeschlagen: {err}"), true);
+            }
+        }
+    }
+
+    fn close_region_picker(&mut self, ctx: &egui::Context) {
+        self.region_picker = None;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+    }
+
+    fn render_region_picker(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.close_region_picker(ctx);
+            self.set_status("Bereichsauswahl abgebrochen.", false);
+            return;
+        }
+
+        let mut finish_rect: Option<RegionRect> = None;
+        let mut cancel = false;
+
+        egui::CentralPanel::default()
+            .frame(Frame::NONE)
+            .show(ctx, |ui| {
+                let full_rect = ui.max_rect();
+                let resp = ui.allocate_rect(full_rect, Sense::click_and_drag());
+                ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+
+                let Some(picker) = self.region_picker.as_mut() else {
+                    return;
+                };
+
+                // Hintergrund-Standbild des Monitors
+                let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                ui.painter()
+                    .image(picker.texture.id(), full_rect, uv, Color32::WHITE);
+
+                if resp.drag_started() {
+                    if let Some(pos) = resp.interact_pointer_pos() {
+                        picker.drag_start = Some(pos);
+                        picker.drag_current = Some(pos);
+                    }
+                }
+                if resp.dragged() {
+                    if let Some(pos) = resp.interact_pointer_pos() {
+                        picker.drag_current = Some(pos);
+                    }
+                }
+
+                let dim = Color32::from_black_alpha(125);
+                if let (Some(a), Some(b)) = (picker.drag_start, picker.drag_current) {
+                    let sel = egui::Rect::from_two_pos(a, b).intersect(full_rect);
+
+                    // 4 abgedunkelte Bereiche rund um das ausgewählte Rechteck
+                    let top = egui::Rect::from_min_max(
+                        full_rect.min,
+                        egui::pos2(full_rect.max.x, sel.min.y),
+                    );
+                    let bottom = egui::Rect::from_min_max(
+                        egui::pos2(full_rect.min.x, sel.max.y),
+                        full_rect.max,
+                    );
+                    let left = egui::Rect::from_min_max(
+                        egui::pos2(full_rect.min.x, sel.min.y),
+                        egui::pos2(sel.min.x, sel.max.y),
+                    );
+                    let right = egui::Rect::from_min_max(
+                        egui::pos2(sel.max.x, sel.min.y),
+                        egui::pos2(full_rect.max.x, sel.max.y),
+                    );
+                    for r in [top, bottom, left, right] {
+                        if r.width() > 0.0 && r.height() > 0.0 {
+                            ui.painter().rect_filled(r, CornerRadius::ZERO, dim);
+                        }
+                    }
+
+                    // Bandicam-roter Rahmen + blaue Eck-Griffe
+                    ui.painter().rect_stroke(
+                        sel,
+                        CornerRadius::ZERO,
+                        Stroke::new(2.0_f32, REC_RED),
+                        egui::StrokeKind::Outside,
+                    );
+                    let handle = 6.0_f32;
+                    for corner in [sel.left_top(), sel.right_top(), sel.left_bottom(), sel.right_bottom()] {
+                        let hr = egui::Rect::from_center_size(corner, Vec2::splat(handle));
+                        ui.painter()
+                            .rect_filled(hr, CornerRadius::same(1), ACCENT_BLUE);
+                    }
+
+                    // Physische Pixelmaße live berechnen & anzeigen
+                    let sx = picker.img_w as f32 / full_rect.width().max(1.0);
+                    let sy = picker.img_h as f32 / full_rect.height().max(1.0);
+                    let px_x = ((sel.min.x - full_rect.min.x) * sx).round().max(0.0) as u32;
+                    let px_y = ((sel.min.y - full_rect.min.y) * sy).round().max(0.0) as u32;
+                    let px_w = (sel.width() * sx).round().max(0.0) as u32;
+                    let px_h = (sel.height() * sy).round().max(0.0) as u32;
+
+                    let badge_text = format!("{px_w} × {px_h}  ({px_x}, {px_y})");
+                    let badge_pos = egui::pos2(
+                        sel.min.x.clamp(full_rect.min.x + 8.0, full_rect.max.x - 190.0),
+                        (sel.min.y - 26.0).max(full_rect.min.y + 44.0),
+                    );
+                    let badge_rect =
+                        egui::Rect::from_min_size(badge_pos, Vec2::new(182.0, 22.0));
+                    ui.painter().rect_filled(
+                        badge_rect,
+                        CornerRadius::same(3),
+                        Color32::from_rgba_unmultiplied(20, 24, 30, 230),
+                    );
+                    ui.painter().text(
+                        badge_rect.center(),
+                        Align2::CENTER_CENTER,
+                        badge_text,
+                        FontId::proportional(12.5),
+                        Color32::WHITE,
+                    );
+
+                    if resp.drag_stopped() {
+                        if px_w >= 16 && px_h >= 16 {
+                            finish_rect = Some(RegionRect {
+                                x: px_x,
+                                y: px_y,
+                                width: px_w,
+                                height: px_h,
+                            });
+                        } else {
+                            cancel = true;
+                        }
+                    }
+                } else {
+                    ui.painter().rect_filled(full_rect, CornerRadius::ZERO, dim);
+                }
+
+                // Hinweis-Banner oben in der Mitte
+                let hint_rect = egui::Rect::from_center_size(
+                    egui::pos2(full_rect.center().x, full_rect.min.y + 24.0),
+                    Vec2::new(500.0, 30.0),
+                );
+                ui.painter().rect_filled(
+                    hint_rect,
+                    CornerRadius::same(4),
+                    Color32::from_rgba_unmultiplied(24, 28, 34, 235),
+                );
+                ui.painter().rect_stroke(
+                    hint_rect,
+                    CornerRadius::same(4),
+                    Stroke::new(1.0_f32, ACCENT_BLUE),
+                    egui::StrokeKind::Inside,
+                );
+                ui.painter().text(
+                    hint_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "Aufnahmebereich mit der Maus aufziehen • Loslassen zum Übernehmen • ESC = Abbruch",
+                    FontId::proportional(12.5),
+                    TEXT_PRIMARY,
+                );
+            });
+
+        if let Some(reg) = finish_rect {
+            self.region = reg;
+            self.capture_mode = CaptureMode::ScreenRegion(reg);
+            self.close_region_picker(ctx);
+            self.set_status(
+                format!(
+                    "Aufnahmebereich markiert: {}×{} bei ({}, {})",
+                    reg.width, reg.height, reg.x, reg.y
+                ),
+                false,
+            );
+        } else if cancel {
+            self.close_region_picker(ctx);
+            self.set_status("Auswahl zu klein – bitte Bereich größer aufziehen.", true);
+        }
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         if ctx.wants_keyboard_input() {
             return;
@@ -719,40 +930,51 @@ impl ScreencraftApp {
                             self.set_status("Modus: Vollbild-Bildschirmaufnahme", false);
                         }
 
-                        let drop_resp = ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("▾").size(12.0).color(Color32::WHITE),
-                                )
-                                .fill(if screen_active {
-                                    ACCENT_BLUE_DARK
-                                } else {
-                                    Color32::from_rgb(48, 56, 68)
-                                })
-                                .corner_radius(CornerRadius::ZERO)
-                                .min_size(Vec2::new(18.0, 58.0)),
-                            )
-                            .on_hover_text("Vollbild oder Rechteck-Bereich wählen");
+                        let (drop_rect, drop_resp) =
+                            ui.allocate_exact_size(Vec2::new(18.0, 58.0), Sense::click());
+                        let drop_bg = if screen_active {
+                            if drop_resp.hovered() {
+                                ACCENT_BLUE
+                            } else {
+                                ACCENT_BLUE_DARK
+                            }
+                        } else if drop_resp.hovered() {
+                            BG_HOVER
+                        } else {
+                            Color32::from_rgb(48, 56, 68)
+                        };
+                        ui.painter()
+                            .rect_filled(drop_rect, CornerRadius::ZERO, drop_bg);
+                        draw_down_arrow(ui.painter(), drop_rect.center(), 4.5, Color32::WHITE);
+                        let drop_resp =
+                            drop_resp.on_hover_text("Vollbild oder Rechteck-Bereich wählen");
                         let screen_popup_id = ui.make_persistent_id("screen_mode_popup");
                         if drop_resp.clicked() {
                             ui.memory_mut(|m| m.toggle_popup(screen_popup_id));
                         }
+                        let mut launch_picker = false;
                         egui::popup_below_widget(
                             ui,
                             screen_popup_id,
                             &drop_resp,
                             egui::PopupCloseBehavior::CloseOnClick,
                             |ui| {
-                                ui.set_min_width(180.0);
+                                ui.set_min_width(220.0);
                                 if ui.button("🖥 Vollbild (Monitor)").clicked() {
                                     self.capture_mode = CaptureMode::ScreenFullscreen;
                                 }
-                                if ui.button("⛶ Rechteck-Bereich...").clicked() {
+                                if ui.button("⛶ Bereich mit Maus markieren").clicked() {
+                                    launch_picker = true;
+                                }
+                                if ui.button("⚙ Bereich manuell eingeben...").clicked() {
                                     self.capture_mode = CaptureMode::ScreenRegion(self.region);
                                     self.show_region_modal = true;
                                 }
                             },
                         );
+                        if launch_picker {
+                            self.start_region_picker(ctx);
+                        }
 
                         // 2) HDMI / Gerät-Modus
                         let dev_active = self.capture_mode == CaptureMode::Device;
@@ -861,14 +1083,18 @@ impl ScreencraftApp {
                         }
 
                         // Kleiner Dropdown-Pfeil für Webcam-Einstellungen (Position, Kamera, Größe)
-                        let cam_drop = ui
-                            .add(
-                                egui::Button::new(RichText::new("▾").size(10.0).color(TEXT_MUTED))
-                                    .frame(false)
-                                    .min_size(Vec2::new(12.0, 44.0)),
-                            )
-                            .on_hover_text("Webcam-Gerät & Position einstellen");
-                        if cam_drop.clicked() {
+                        let (cam_drop_rect, cam_drop) =
+                            ui.allocate_exact_size(Vec2::new(12.0, 44.0), Sense::click());
+                        draw_down_arrow(
+                            ui.painter(),
+                            cam_drop_rect.center(),
+                            3.5,
+                            if cam_drop.hovered() { TEXT_PRIMARY } else { TEXT_MUTED },
+                        );
+                        if cam_drop
+                            .on_hover_text("Webcam-Gerät & Position einstellen")
+                            .clicked()
+                        {
                             self.show_webcam_modal = true;
                         }
 
@@ -909,14 +1135,19 @@ impl ScreencraftApp {
                                 }
                                 draw_vertical_vu_meter(ui, speaker_level, false);
                             });
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("▾").size(10.0).color(TEXT_MUTED),
-                                    )
-                                    .frame(false)
-                                    .min_size(Vec2::new(34.0, 10.0)),
-                                )
+                            let (sp_arrow_rect, sp_arrow_resp) =
+                                ui.allocate_exact_size(Vec2::new(34.0, 12.0), Sense::click());
+                            draw_down_arrow(
+                                ui.painter(),
+                                sp_arrow_rect.center(),
+                                3.5,
+                                if sp_arrow_resp.hovered() {
+                                    TEXT_PRIMARY
+                                } else {
+                                    TEXT_MUTED
+                                },
+                            );
+                            if sp_arrow_resp
                                 .on_hover_text("Audio-Einstellungen")
                                 .clicked()
                             {
@@ -926,7 +1157,7 @@ impl ScreencraftApp {
 
                         ui.add_space(4.0);
 
-                        // Mikrofon + Echtzeit-Sprachpegelbalken + ▾ Gerätewahl
+                        // Mikrofon (Vektor-Icon!) + Echtzeit-Sprachpegelbalken + ▾ Gerätewahl
                         let mic_popup_id = ui.make_persistent_id("mic_device_popup");
                         let mut mic_drop_resp: Option<egui::Response> = None;
                         ui.vertical(|ui| {
@@ -943,19 +1174,14 @@ impl ScreencraftApp {
                                 };
                                 let mic_tip = self
                                     .selected_mic_name()
-                                    .map(|m| format!("Mikrofon ({m}) – Klicken zum Ein-/Ausschalten"))
+                                    .map(|m| {
+                                        format!("Mikrofon ({m}) – Klicken zum Ein-/Ausschalten")
+                                    })
                                     .unwrap_or_else(|| "Kein Mikrofon erkannt".into());
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("🎙").size(16.0).color(mic_col),
-                                        )
-                                        .frame(false)
-                                        .min_size(Vec2::new(26.0, 28.0)),
-                                    )
-                                    .on_hover_text(mic_tip)
-                                    .clicked()
-                                {
+                                let (mic_rect, mic_resp) =
+                                    ui.allocate_exact_size(Vec2::new(26.0, 28.0), Sense::click());
+                                draw_mic_icon(ui.painter(), mic_rect.center(), mic_col);
+                                if mic_resp.on_hover_text(mic_tip).clicked() {
                                     if self.dshow.audio_devices.is_empty() {
                                         self.set_status("Kein Mikrofon erkannt.", true);
                                     } else {
@@ -973,15 +1199,19 @@ impl ScreencraftApp {
                                 draw_vertical_vu_meter(ui, mic_level, true);
                             });
 
-                            let drop_btn = ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("▾").size(10.0).color(TEXT_MUTED),
-                                    )
-                                    .frame(false)
-                                    .min_size(Vec2::new(34.0, 10.0)),
-                                )
-                                .on_hover_text("Mikrofon auswählen");
+                            let (md_rect, drop_btn) =
+                                ui.allocate_exact_size(Vec2::new(34.0, 12.0), Sense::click());
+                            draw_down_arrow(
+                                ui.painter(),
+                                md_rect.center(),
+                                3.5,
+                                if drop_btn.hovered() {
+                                    TEXT_PRIMARY
+                                } else {
+                                    TEXT_MUTED
+                                },
+                            );
+                            let drop_btn = drop_btn.on_hover_text("Mikrofon auswählen");
                             if drop_btn.clicked() {
                                 ui.memory_mut(|m| m.toggle_popup(mic_popup_id));
                             }
@@ -1137,20 +1367,17 @@ impl ScreencraftApp {
                         } else {
                             Color32::from_rgb(95, 102, 114)
                         };
-                        let pause_btn = egui::Button::new(
-                            RichText::new("⏸").size(19.0).color(pause_col),
-                        )
-                        .frame(false)
-                        .min_size(Vec2::new(28.0, 44.0));
-                        if ui
-                            .add_enabled(is_recording && supports_pause, pause_btn)
-                            .on_hover_text(if is_recording && !supports_pause {
+                        let (pause_rect, pause_resp) =
+                            ui.allocate_exact_size(Vec2::new(28.0, 44.0), Sense::click());
+                        draw_pause_icon(ui.painter(), pause_rect.center(), pause_col);
+                        let pause_resp = pause_resp.on_hover_text(
+                            if is_recording && !supports_pause {
                                 "Pause bei aktiver Audio-/Geräteaufnahme deaktiviert"
                             } else {
                                 "Aufnahme pausieren / fortsetzen (F9)"
-                            })
-                            .clicked()
-                        {
+                            },
+                        );
+                        if is_recording && supports_pause && pause_resp.clicked() {
                             if let Some(session) = self.session.as_mut() {
                                 session.toggle_pause();
                             }
@@ -1206,6 +1433,7 @@ impl ScreencraftApp {
                             .unwrap_or_else(|| "Bildschirm 1".into()),
                     };
 
+                    let mut launch_picker = false;
                     ui.add_enabled_ui(!is_recording, |ui| {
                         egui::ComboBox::from_id_salt("monitor_selector")
                             .selected_text(RichText::new(banner).size(12.0).color(TEXT_PRIMARY))
@@ -1230,40 +1458,51 @@ impl ScreencraftApp {
                                     }
                                 }
                                 ui.separator();
-                                if ui.button("⛶ Rechteck-Bereich anpassen...").clicked() {
+                                if ui.button("⛶ Bereich mit Maus markieren").clicked() {
+                                    launch_picker = true;
+                                }
+                                if ui.button("⚙ Bereich manuell eingeben...").clicked() {
                                     self.capture_mode = CaptureMode::ScreenRegion(self.region);
                                     self.show_region_modal = true;
                                 }
                             });
                     });
+                    if launch_picker {
+                        self.start_region_picker(ctx);
+                    }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let chev = if self.toolbar_collapsed { "⌄" } else { "⌃" };
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new(chev).color(TEXT_MUTED))
-                                    .frame(false),
-                            )
+                        let (chev_rect, chev_resp) =
+                            ui.allocate_exact_size(Vec2::new(22.0, 20.0), Sense::click());
+                        draw_chevron(
+                            ui.painter(),
+                            chev_rect.center(),
+                            !self.toolbar_collapsed,
+                            if chev_resp.hovered() {
+                                TEXT_PRIMARY
+                            } else {
+                                TEXT_MUTED
+                            },
+                        );
+                        if chev_resp
                             .on_hover_text("Werkzeugleiste ein-/ausblenden")
                             .clicked()
                         {
                             self.toolbar_collapsed = !self.toolbar_collapsed;
                         }
                         ui.label(RichText::new("|").color(BORDER_SUBTLE));
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("🎙").color(if self.mic_enabled {
-                                        STATUS_OK
-                                    } else {
-                                        TEXT_MUTED
-                                    }),
-                                )
-                                .frame(false),
-                            )
-                            .on_hover_text("Audios & Mikrofon")
-                            .clicked()
-                        {
+                        let (m_rect, m_resp) =
+                            ui.allocate_exact_size(Vec2::new(22.0, 20.0), Sense::click());
+                        draw_mic_icon(
+                            ui.painter(),
+                            m_rect.center(),
+                            if self.mic_enabled {
+                                STATUS_OK
+                            } else {
+                                TEXT_MUTED
+                            },
+                        );
+                        if m_resp.on_hover_text("Audios & Mikrofon").clicked() {
                             self.page = SidebarPage::Start;
                             self.start_tab = StartTab::Audios;
                             self.refresh_entries();
@@ -1642,9 +1881,9 @@ impl ScreencraftApp {
             ui.horizontal(|ui| {
                 let is_rec = self.session.is_some();
                 let btn_text = if is_rec {
-                    "⏹ Audio-Aufnahme stoppen"
+                    "■ Audio-Aufnahme stoppen"
                 } else {
-                    "🎙 Audio-Aufnahme (.m4a) starten"
+                    "● Audio-Aufnahme (.m4a) starten"
                 };
                 if ui
                     .add(
@@ -2258,6 +2497,7 @@ impl ScreencraftApp {
         // 2. Rechteck-Bereich Modal
         if self.show_region_modal {
             let mut open = self.show_region_modal;
+            let mut start_mouse_pick = false;
             let mon = self.monitors.get(self.selected_monitor).cloned();
             let max_w = mon.as_ref().map(|m| m.width).unwrap_or(1920);
             let max_h = mon.as_ref().map(|m| m.height).unwrap_or(1080);
@@ -2268,6 +2508,21 @@ impl ScreencraftApp {
                 .resizable(false)
                 .default_width(350.0)
                 .show(ctx, |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("⛶ Mit der Maus auf dem Bildschirm markieren")
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(ACCENT_BLUE)
+                            .min_size(Vec2::new(ui.available_width(), 32.0)),
+                        )
+                        .clicked()
+                    {
+                        start_mouse_pick = true;
+                    }
+                    ui.add_space(8.0);
                     ui.label(
                         RichText::new(format!("Monitor-Auflösung: {max_w}x{max_h}"))
                             .size(12.0)
@@ -2317,6 +2572,9 @@ impl ScreencraftApp {
                 });
             if !open {
                 self.show_region_modal = false;
+            }
+            if start_mouse_pick {
+                self.start_region_picker(ctx);
             }
         }
 
@@ -2425,6 +2683,11 @@ impl ScreencraftApp {
 
 impl eframe::App for ScreencraftApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.region_picker.is_some() {
+            self.render_region_picker(ctx);
+            return;
+        }
+
         self.handle_shortcuts(ctx);
 
         if let Some(session) = self.session.as_ref() {
@@ -2460,6 +2723,74 @@ impl eframe::App for ScreencraftApp {
 
         self.render_modals(ctx);
     }
+}
+
+/// Zeichnet ein scharfes Vektor-Dreieck nach unten (Dropdown-Indikator).
+fn draw_down_arrow(painter: &egui::Painter, center: egui::Pos2, half: f32, color: Color32) {
+    let pts = vec![
+        egui::pos2(center.x - half, center.y - half * 0.45),
+        egui::pos2(center.x + half, center.y - half * 0.45),
+        egui::pos2(center.x, center.y + half * 0.65),
+    ];
+    painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+}
+
+/// Zeichnet ein scharfes Vektor-Mikrofon-Icon (Kapsel + Bügel + Fuß).
+fn draw_mic_icon(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
+    let cap = egui::Rect::from_center_size(
+        egui::pos2(center.x, center.y - 3.0),
+        Vec2::new(6.0, 10.0),
+    );
+    painter.rect_filled(cap, CornerRadius::same(3), color);
+    let st = Stroke::new(1.5_f32, color);
+    // U-Bügel um die Kapsel
+    let r = 5.5_f32;
+    let cy = center.y - 1.5;
+    let pts: Vec<egui::Pos2> = (0..=8)
+        .map(|i| {
+            let angle = std::f32::consts::PI * (i as f32 / 8.0);
+            egui::pos2(center.x + angle.cos() * r, cy + angle.sin() * r)
+        })
+        .collect();
+    painter.add(egui::Shape::line(pts, st));
+    // Ständer & Fuß
+    painter.line_segment(
+        [egui::pos2(center.x, cy + r), egui::pos2(center.x, cy + r + 3.5)],
+        st,
+    );
+    painter.line_segment(
+        [
+            egui::pos2(center.x - 4.0, cy + r + 3.5),
+            egui::pos2(center.x + 4.0, cy + r + 3.5),
+        ],
+        st,
+    );
+}
+
+/// Zeichnet einen scharfen Vektor-Chevron (^ oder v).
+fn draw_chevron(painter: &egui::Painter, center: egui::Pos2, up: bool, color: Color32) {
+    let dy = if up { 2.5_f32 } else { -2.5_f32 };
+    let st = Stroke::new(1.6_f32, color);
+    let pts = vec![
+        egui::pos2(center.x - 4.5, center.y + dy),
+        egui::pos2(center.x, center.y - dy),
+        egui::pos2(center.x + 4.5, center.y + dy),
+    ];
+    painter.add(egui::Shape::line(pts, st));
+}
+
+/// Zeichnet zwei scharfe Pause-Balken (||).
+fn draw_pause_icon(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
+    let left = egui::Rect::from_center_size(
+        egui::pos2(center.x - 4.0, center.y),
+        Vec2::new(4.0, 15.0),
+    );
+    let right = egui::Rect::from_center_size(
+        egui::pos2(center.x + 4.0, center.y),
+        Vec2::new(4.0, 15.0),
+    );
+    painter.rect_filled(left, CornerRadius::same(1), color);
+    painter.rect_filled(right, CornerRadius::same(1), color);
 }
 
 /// Zeichnet den vertikalen Bandicam-Pegelbalken neben Lautsprecher & Mikrofon.
