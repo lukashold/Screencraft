@@ -1,4 +1,4 @@
-name: Build & Package Screencraft (Windows x64 & ARM64, macOS, Linux)
+name: Build & Release Installers (Windows x64/ARM64, macOS DMG, Debian/Ubuntu DEB)
 
 on:
   push:
@@ -8,9 +8,12 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-windows:
-    name: Windows (${{ matrix.arch }} + Inno Setup Installer)
+    name: Windows Installer (${{ matrix.arch }})
     runs-on: windows-latest
     strategy:
       matrix:
@@ -43,7 +46,7 @@ jobs:
             "/DMyArch=${{ matrix.arch }}" `
             "/DMyExePath=..\target\${{ matrix.target }}\release\screencraft.exe" `
             installer\screencraft.iss
-      - name: Upload Windows Binary & Installer (${{ matrix.arch }})
+      - name: Upload Windows Installer (${{ matrix.arch }})
         uses: actions/upload-artifact@v4
         with:
           name: screencraft-windows-${{ matrix.arch }}
@@ -52,11 +55,15 @@ jobs:
             dist/Screencraft-Setup-*-${{ matrix.arch }}.exe
 
   build-macos:
-    name: macOS (${{ matrix.target }})
+    name: macOS DMG Installer (${{ matrix.arch }})
     runs-on: macos-latest
     strategy:
       matrix:
-        target: [ aarch64-apple-darwin, x86_64-apple-darwin ]
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+          - arch: x64
+            target: x86_64-apple-darwin
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -68,34 +75,38 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: macos-${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.toml') }}
+          key: macos-${{ matrix.arch }}-cargo-${{ hashFiles('**/Cargo.toml') }}
       - name: Build macOS Binary
         run: cargo build --release --target ${{ matrix.target }}
-      - name: Package Screencraft.app
+      - name: Build macOS .app & .dmg Installer
         run: |
-          mkdir -p dist/Screencraft.app/Contents/MacOS dist/Screencraft.app/Contents/Resources
-          cp target/${{ matrix.target }}/release/screencraft dist/Screencraft.app/Contents/MacOS/screencraft
-          cp assets/icon.png dist/Screencraft.app/Contents/Resources/icon.png
-          cat > dist/Screencraft.app/Contents/Info.plist << 'EOF'
+          mkdir -p dist/dmg/Screencraft.app/Contents/MacOS dist/dmg/Screencraft.app/Contents/Resources
+          cp target/${{ matrix.target }}/release/screencraft dist/dmg/Screencraft.app/Contents/MacOS/screencraft
+          cp assets/icon.png dist/dmg/Screencraft.app/Contents/Resources/icon.png
+          cat > dist/dmg/Screencraft.app/Contents/Info.plist << 'EOF'
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0"><dict>
             <key>CFBundleName</key><string>Screencraft</string>
+            <key>CFBundleDisplayName</key><string>Screencraft</string>
             <key>CFBundleExecutable</key><string>screencraft</string>
             <key>CFBundleIdentifier</key><string>io.github.lukashold.screencraft</string>
             <key>CFBundleVersion</key><string>0.1.0</string>
+            <key>CFBundleShortVersionString</key><string>0.1.0</string>
             <key>CFBundlePackageType</key><string>APPL</string>
+            <key>NSHighResolutionCapable</key><true/>
           </dict></plist>
           EOF
-          cd dist && zip -r screencraft-${{ matrix.target }}.zip Screencraft.app
-      - name: Upload macOS Bundle
+          ln -s /Applications dist/dmg/Applications
+          hdiutil create -volname "Screencraft" -srcfolder dist/dmg -ov -format UDZO dist/Screencraft-0.1.0-macOS-${{ matrix.arch }}.dmg
+      - name: Upload macOS DMG Installer (${{ matrix.arch }})
         uses: actions/upload-artifact@v4
         with:
-          name: screencraft-macos-${{ matrix.target }}
-          path: dist/screencraft-${{ matrix.target }}.zip
+          name: screencraft-macos-${{ matrix.arch }}
+          path: dist/Screencraft-0.1.0-macOS-${{ matrix.arch }}.dmg
 
   build-linux:
-    name: Linux (x86_64)
+    name: Linux Debian/Ubuntu Installer (.deb)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -113,14 +124,59 @@ jobs:
           key: linux-cargo-${{ hashFiles('**/Cargo.toml') }}
       - name: Build Linux Release
         run: cargo build --release
-      - name: Package Tarball
+      - name: Build Debian/Ubuntu .deb Installer
         run: |
-          mkdir -p dist/screencraft-linux-x86_64
-          cp target/release/screencraft dist/screencraft-linux-x86_64/
-          cp assets/icon.png dist/screencraft-linux-x86_64/
-          tar -czf dist/screencraft-linux-x86_64.tar.gz -C dist screencraft-linux-x86_64
-      - name: Upload Linux Tarball
+          PKG=dist/screencraft_0.1.0_amd64
+          mkdir -p "$PKG/DEBIAN" "$PKG/usr/bin" "$PKG/usr/share/applications" "$PKG/usr/share/icons/hicolor/256x256/apps"
+          cp target/release/screencraft "$PKG/usr/bin/screencraft"
+          chmod 755 "$PKG/usr/bin/screencraft"
+          cp assets/icon.png "$PKG/usr/share/icons/hicolor/256x256/apps/screencraft.png"
+          cat > "$PKG/DEBIAN/control" << 'EOF'
+          Package: screencraft
+          Version: 0.1.0
+          Section: video
+          Priority: optional
+          Architecture: amd64
+          Depends: ffmpeg
+          Maintainer: lukashold <lukashold@users.noreply.github.com>
+          Description: Lightweight Open-Source Rust Screen Recorder
+           Bandicam-inspired screen recorder with H.265/HEVC, AV1 & H.264 compression,
+           live audio meters, multi-monitor support, and lossless MP4 trimming.
+          EOF
+          cat > "$PKG/usr/share/applications/screencraft.desktop" << 'EOF'
+          [Desktop Entry]
+          Name=Screencraft
+          Comment=Open-Source Rust Screen Recorder (HEVC/AV1)
+          Exec=/usr/bin/screencraft
+          Icon=screencraft
+          Terminal=false
+          Type=Application
+          Categories=AudioVideo;Recorder;
+          EOF
+          dpkg-deb --build "$PKG"
+      - name: Upload Debian/Ubuntu .deb Installer
         uses: actions/upload-artifact@v4
         with:
-          name: screencraft-linux-x86_64
-          path: dist/screencraft-linux-x86_64.tar.gz
+          name: screencraft-linux-deb
+          path: dist/screencraft_0.1.0_amd64.deb
+
+  release:
+    name: Publish GitHub Release
+    needs: [ build-windows, build-macos, build-linux ]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download All Installers
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Publish Release Assets
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/screencraft-windows-x64/Screencraft-Setup-*-x64.exe
+            artifacts/screencraft-windows-arm64/Screencraft-Setup-*-arm64.exe
+            artifacts/screencraft-macos-arm64/*.dmg
+            artifacts/screencraft-macos-x64/*.dmg
+            artifacts/screencraft-linux-deb/*.deb
