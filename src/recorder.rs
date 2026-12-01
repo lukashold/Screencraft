@@ -294,6 +294,7 @@ pub fn detect_monitors() -> Vec<MonitorInfo> {
 }
 
 pub fn detect_dshow_devices() -> DshowDevices {
+    #[allow(unused_mut)]
     let mut devices = DshowDevices::default();
     #[cfg(target_os = "windows")]
     {
