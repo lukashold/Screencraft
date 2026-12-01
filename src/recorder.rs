@@ -12,11 +12,39 @@ pub struct MonitorInfo {
     pub index: usize,
     pub width: u32,
     pub height: u32,
-    #[allow(dead_code)]
     pub x: i32,
-    #[allow(dead_code)]
     pub y: i32,
     pub banner_text: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MonitorTarget {
+    Single(usize),
+    All,
+}
+
+pub fn combined_monitors_bounds(monitors: &[MonitorInfo]) -> (i32, i32, u32, u32) {
+    if monitors.is_empty() {
+        return (0, 0, 1920, 1080);
+    }
+    let min_x = monitors.iter().map(|m| m.x).min().unwrap_or(0);
+    let min_y = monitors.iter().map(|m| m.y).min().unwrap_or(0);
+    let max_x = monitors
+        .iter()
+        .map(|m| m.x + m.width as i32)
+        .max()
+        .unwrap_or(1920);
+    let max_y = monitors
+        .iter()
+        .map(|m| m.y + m.height as i32)
+        .max()
+        .unwrap_or(1080);
+    (
+        min_x,
+        min_y,
+        (max_x - min_x).max(1) as u32,
+        (max_y - min_y).max(1) as u32,
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -147,7 +175,7 @@ pub struct WebcamOverlayConfig {
 
 #[derive(Clone)]
 pub struct RecordConfig {
-    pub monitor_index: usize,
+    pub monitor_target: MonitorTarget,
     pub output_dir: PathBuf,
     pub fps: u32,
     pub crf: u32,
@@ -336,36 +364,80 @@ pub fn take_screenshot(
     output_dir: &Path,
     format: ShotFormat,
 ) -> Result<PathBuf, String> {
-    take_screenshot_area(monitor_index, output_dir, format, None)
+    take_screenshot_area(MonitorTarget::Single(monitor_index), output_dir, format, None)
 }
 
-/// Nimmt ein Roh-RGBA-Standbild des gewählten Monitors auf (für die interaktive Maus-Bereichsauswahl).
-pub fn capture_monitor_rgba(monitor_index: usize) -> Result<(u32, u32, Vec<u8>), String> {
+fn capture_monitors_composite(monitors: &[xcap::Monitor]) -> Result<xcap::image::RgbaImage, String> {
+    if monitors.is_empty() {
+        return Err("Keine Monitore gefunden.".into());
+    }
+    if monitors.len() == 1 {
+        return monitors[0].capture_image().map_err(|e| e.to_string());
+    }
+    let mut shots = Vec::with_capacity(monitors.len());
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+
+    for m in monitors {
+        let img = m.capture_image().map_err(|e| e.to_string())?;
+        let mx = m.x().unwrap_or(0);
+        let my = m.y().unwrap_or(0);
+        let mw = img.width() as i32;
+        let mh = img.height() as i32;
+        min_x = min_x.min(mx);
+        min_y = min_y.min(my);
+        max_x = max_x.max(mx + mw);
+        max_y = max_y.max(my + mh);
+        shots.push((mx, my, img));
+    }
+
+    let total_w = (max_x - min_x).max(1) as u32;
+    let total_h = (max_y - min_y).max(1) as u32;
+    let mut canvas = xcap::image::RgbaImage::new(total_w, total_h);
+    for (mx, my, img) in shots {
+        let ox = (mx - min_x).max(0) as i64;
+        let oy = (my - min_y).max(0) as i64;
+        xcap::image::imageops::replace(&mut canvas, &img, ox, oy);
+    }
+    Ok(canvas)
+}
+
+/// Nimmt ein Roh-RGBA-Standbild des gewählten Monitors (oder aller Monitore) auf.
+pub fn capture_target_rgba(target: MonitorTarget) -> Result<(u32, u32, Vec<u8>), String> {
     let monitors = xcap::Monitor::all().map_err(|e| e.to_string())?;
-    let monitor = monitors
-        .into_iter()
-        .nth(monitor_index)
-        .ok_or_else(|| "Ausgewählter Monitor nicht gefunden.".to_string())?;
-    let image = monitor.capture_image().map_err(|e| e.to_string())?;
+    let image = match target {
+        MonitorTarget::Single(idx) => monitors
+            .into_iter()
+            .nth(idx)
+            .ok_or_else(|| "Ausgewählter Monitor nicht gefunden.".to_string())?
+            .capture_image()
+            .map_err(|e| e.to_string())?,
+        MonitorTarget::All => capture_monitors_composite(&monitors)?,
+    };
     let w = image.width();
     let h = image.height();
     Ok((w, h, image.into_raw()))
 }
 
 pub fn take_screenshot_area(
-    monitor_index: usize,
+    target: MonitorTarget,
     output_dir: &Path,
     format: ShotFormat,
     region: Option<RegionRect>,
 ) -> Result<PathBuf, String> {
     std::fs::create_dir_all(output_dir).map_err(|e| e.to_string())?;
     let monitors = xcap::Monitor::all().map_err(|e| e.to_string())?;
-    let monitor = monitors
-        .into_iter()
-        .nth(monitor_index)
-        .ok_or_else(|| "Ausgewählter Monitor nicht gefunden.".to_string())?;
-
-    let image = monitor.capture_image().map_err(|e| e.to_string())?;
+    let image = match target {
+        MonitorTarget::Single(idx) => monitors
+            .into_iter()
+            .nth(idx)
+            .ok_or_else(|| "Ausgewählter Monitor nicht gefunden.".to_string())?
+            .capture_image()
+            .map_err(|e| e.to_string())?,
+        MonitorTarget::All => capture_monitors_composite(&monitors)?,
+    };
     let filename = format!(
         "screencraft {}.{}",
         Local::now().format("%Y-%m-%d %H-%M-%S-%3f"),
@@ -603,13 +675,19 @@ pub fn start_recording(config: RecordConfig) -> Result<RecordingSession, String>
 
     let worker = thread::spawn(move || -> Result<(), String> {
         let monitors = xcap::Monitor::all().map_err(|e| e.to_string())?;
-        let monitor = monitors
-            .into_iter()
-            .nth(config.monitor_index)
-            .ok_or_else(|| "Monitor nicht verfügbar.".to_string())?;
+        let capture_one = || -> Result<xcap::image::RgbaImage, String> {
+            match config.monitor_target {
+                MonitorTarget::Single(idx) => monitors
+                    .get(idx)
+                    .ok_or_else(|| "Monitor nicht verfügbar.".to_string())?
+                    .capture_image()
+                    .map_err(|e| e.to_string()),
+                MonitorTarget::All => capture_monitors_composite(&monitors),
+            }
+        };
 
         // Erstes Frame abrufen, um exakte physische Pixelmaße (inkl. Windows-DPI-Skalierung) zu erhalten
-        let first_frame = monitor.capture_image().map_err(|e| e.to_string())?;
+        let first_frame = capture_one()?;
         let width = first_frame.width();
         let height = first_frame.height();
         let size_arg = format!("{}x{}", width, height);
@@ -729,7 +807,7 @@ pub fn start_recording(config: RecordConfig) -> Result<RecordingSession, String>
             }
 
             let tick = Instant::now();
-            if let Ok(frame) = monitor.capture_image() {
+            if let Ok(frame) = capture_one() {
                 if frame.width() == width && frame.height() == height {
                     last_raw = frame.into_raw();
                 }
@@ -933,7 +1011,7 @@ mod tests {
         assert!(std::fs::metadata(&shot).unwrap().len() > 0);
 
         let session = start_recording(RecordConfig {
-            monitor_index: 0,
+            monitor_target: MonitorTarget::Single(0),
             output_dir: tmp.clone(),
             fps: 15,
             crf: 26,

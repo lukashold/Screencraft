@@ -1,36 +1,49 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio_meter;
+mod border_overlay;
+mod i18n;
+mod icons;
 mod recorder;
 
 use audio_meter::AudioMonitor;
+use border_overlay::BorderOverlay;
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, RichText,
     ScrollArea, Sense, Stroke, Vec2,
 };
+use i18n::{strings, Language};
+use icons::{
+    draw_camera_icon, draw_chevron, draw_gamepad_icon, draw_hdmi_icon, draw_mic_icon,
+    draw_monitor_icon, draw_mouse_click_icon, draw_pause_icon, draw_speaker_icon,
+    draw_text_t_icon, draw_vertical_vu_meter, draw_webcam_icon,
+};
 use recorder::{
-    capture_monitor_rgba, detect_dshow_devices, detect_monitors, ffmpeg_available,
-    lossless_trim_video, start_audio_recording, start_recording, take_screenshot_area, CaptureMode,
-    DshowDevices, MonitorInfo, RecordConfig, RecordingSession, RegionRect, ShotFormat, VideoCodec,
-    WebcamCorner, WebcamOverlayConfig,
+    capture_target_rgba, combined_monitors_bounds, detect_dshow_devices, detect_monitors,
+    ffmpeg_available, lossless_trim_video, start_audio_recording, start_recording,
+    take_screenshot_area, CaptureMode, DshowDevices, MonitorInfo, MonitorTarget, RecordConfig,
+    RecordingSession, RegionRect, ShotFormat, VideoCodec, WebcamCorner, WebcamOverlayConfig,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-// Bandicam-inspiriertes Farbschema
+// Bandicam-inspiriertes Farbschema (Original-Palette)
 const BG_WINDOW: Color32 = Color32::from_rgb(29, 33, 40);
 const BG_HEADER: Color32 = Color32::from_rgb(33, 38, 46);
-const BG_TOOLBAR: Color32 = Color32::from_rgb(47, 54, 64);
+const BG_TOOLBAR: Color32 = Color32::from_rgb(37, 42, 49);
 const BG_STRIP: Color32 = Color32::from_rgb(38, 44, 53);
 const BG_SIDEBAR: Color32 = Color32::from_rgb(43, 49, 58);
 const BG_PANEL: Color32 = Color32::from_rgb(28, 32, 38);
 const BG_CARD: Color32 = Color32::from_rgb(38, 44, 53);
-const BG_TILE: Color32 = Color32::from_rgb(56, 65, 78);
+const BG_TILE: Color32 = Color32::from_rgb(76, 107, 150);
+const BG_TILE_HOVER: Color32 = Color32::from_rgb(90, 125, 172);
 const BG_HOVER: Color32 = Color32::from_rgb(58, 68, 82);
-const ACCENT_BLUE: Color32 = Color32::from_rgb(53, 122, 232);
-const ACCENT_BLUE_DARK: Color32 = Color32::from_rgb(40, 96, 182);
-const REC_RED: Color32 = Color32::from_rgb(228, 38, 36);
+const ACCENT_BLUE: Color32 = Color32::from_rgb(85, 145, 242);
+const ACCENT_BLUE_DARK: Color32 = Color32::from_rgb(66, 124, 218);
+const ICON_LIGHT: Color32 = Color32::from_rgb(206, 214, 224);
+const ICON_DIM: Color32 = Color32::from_rgb(108, 117, 130);
+const REC_RED: Color32 = Color32::from_rgb(226, 44, 40);
 const REC_RED_ACTIVE: Color32 = Color32::from_rgb(184, 28, 28);
 const PAUSE_AMBER: Color32 = Color32::from_rgb(235, 160, 40);
 const TEXT_PRIMARY: Color32 = Color32::from_rgb(236, 240, 246);
@@ -110,13 +123,16 @@ struct RegionPickerState {
 }
 
 struct ScreencraftApp {
+    lang: Language,
     page: SidebarPage,
     start_tab: StartTab,
     sort_order: SortOrder,
     toolbar_collapsed: bool,
 
     monitors: Vec<MonitorInfo>,
-    selected_monitor: usize,
+    monitor_target: MonitorTarget,
+    show_red_border: bool,
+    border_overlay: BorderOverlay,
     dshow: DshowDevices,
     selected_audio: Option<usize>,
     selected_video: Option<usize>,
@@ -211,12 +227,15 @@ impl ScreencraftApp {
         };
 
         let mut app = Self {
+            lang: Language::De,
             page: SidebarPage::Start,
             start_tab: StartTab::Videos,
             sort_order: SortOrder::Datum,
             toolbar_collapsed: false,
             monitors,
-            selected_monitor: 0,
+            monitor_target: MonitorTarget::Single(0),
+            show_red_border: true,
+            border_overlay: BorderOverlay::new(),
             dshow,
             selected_audio,
             selected_video,
@@ -267,8 +286,10 @@ impl ScreencraftApp {
 
     fn refresh_devices(&mut self) {
         self.monitors = detect_monitors();
-        if self.selected_monitor >= self.monitors.len() {
-            self.selected_monitor = 0;
+        if let MonitorTarget::Single(idx) = self.monitor_target {
+            if idx >= self.monitors.len() {
+                self.monitor_target = MonitorTarget::Single(0);
+            }
         }
         self.dshow = detect_dshow_devices();
         if self.selected_audio.is_some_and(|i| i >= self.dshow.audio_devices.len()) {
@@ -280,6 +301,38 @@ impl ScreencraftApp {
         let mic_name = self.selected_mic_name();
         self.audio_monitor.switch_mic(mic_name.as_deref());
         self.ffmpeg_ok = ffmpeg_available();
+    }
+
+    fn target_bounds(&self) -> (i32, i32, u32, u32) {
+        match self.monitor_target {
+            MonitorTarget::Single(idx) => self
+                .monitors
+                .get(idx)
+                .map(|m| (m.x, m.y, m.width, m.height))
+                .unwrap_or((0, 0, 1920, 1080)),
+            MonitorTarget::All => combined_monitors_bounds(&self.monitors),
+        }
+    }
+
+    fn sync_border_overlay(&mut self) {
+        if !self.show_red_border
+            || self.region_picker.is_some()
+            || self.capture_mode == CaptureMode::Device
+        {
+            self.border_overlay.set_rect(None);
+            return;
+        }
+        let (bx, by, bw, bh) = self.target_bounds();
+        let rect = match self.capture_mode {
+            CaptureMode::ScreenRegion(_) => (
+                bx + self.region.x as i32,
+                by + self.region.y as i32,
+                self.region.width.min(bw) as i32,
+                self.region.height.min(bh) as i32,
+            ),
+            _ => (bx, by, bw as i32, bh as i32),
+        };
+        self.border_overlay.set_rect(Some(rect));
     }
 
     fn selected_mic_name(&self) -> Option<String> {
@@ -430,7 +483,7 @@ impl ScreencraftApp {
         let has_cam_pip = webcam_pip.is_some();
 
         let config = RecordConfig {
-            monitor_index: self.selected_monitor,
+            monitor_target: self.monitor_target,
             output_dir: self.output_dir.clone(),
             fps: self.fps,
             crf: self.crf,
@@ -505,7 +558,7 @@ impl ScreencraftApp {
             _ => None,
         };
         match take_screenshot_area(
-            self.selected_monitor,
+            self.monitor_target,
             &self.output_dir,
             self.shot_format,
             region,
@@ -563,7 +616,8 @@ impl ScreencraftApp {
         if self.session.is_some() {
             return;
         }
-        match capture_monitor_rgba(self.selected_monitor) {
+        self.border_overlay.set_rect(None);
+        match capture_target_rgba(self.monitor_target) {
             Ok((w, h, rgba)) => {
                 let color_img =
                     egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
@@ -822,11 +876,41 @@ impl ScreencraftApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .add(egui::Button::new(RichText::new("?").color(TEXT_MUTED)).frame(false))
-                            .on_hover_text("Über Screencraft")
+                            .on_hover_text("Über Screencraft / About")
                             .clicked()
                         {
                             self.page = SidebarPage::Ueber;
                         }
+                        let lang_btn = ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(self.lang.code())
+                                        .size(11.0)
+                                        .strong()
+                                        .color(TEXT_MUTED),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text("Sprache / Language wechseln");
+                        let lang_popup = ui.make_persistent_id("lang_header_popup");
+                        if lang_btn.clicked() {
+                            ui.memory_mut(|m| m.toggle_popup(lang_popup));
+                        }
+                        egui::popup_below_widget(
+                            ui,
+                            lang_popup,
+                            &lang_btn,
+                            egui::PopupCloseBehavior::CloseOnClick,
+                            |ui| {
+                                ui.set_min_width(110.0);
+                                for l in Language::ALL {
+                                    if ui.selectable_label(self.lang == l, l.name()).clicked() {
+                                        self.lang = l;
+                                        self.set_status(strings(l).footer_tip, false);
+                                    }
+                                }
+                            },
+                        );
                         let timer_col = if self.auto_stop_enabled {
                             ACCENT_BLUE
                         } else {
@@ -891,38 +975,43 @@ impl ScreencraftApp {
             .frame(
                 Frame::default()
                     .fill(BG_TOOLBAR)
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(24, 28, 34)))
                     .inner_margin(Margin::symmetric(0, 0)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                ui.set_height(64.0);
+                ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 1.0;
 
-                    // 1) Bildschirm-Aufnahmemodus + Dropdown (Vollbild / Rechteck-Bereich)
+                    // === 1) Linke Bandicam-Modus-Kacheln (Bildschirm + v | HDMI | Spiel) ===
                     let screen_active = matches!(
                         self.capture_mode,
                         CaptureMode::ScreenFullscreen | CaptureMode::ScreenRegion(_)
                     );
-                    let screen_bg = if screen_active { ACCENT_BLUE } else { BG_TILE };
 
                     ui.add_enabled_ui(!is_recording, |ui| {
-                        let screen_btn = egui::Button::new(
-                            RichText::new(
-                                if matches!(self.capture_mode, CaptureMode::ScreenRegion(_)) {
-                                    "⛶"
-                                } else {
-                                    "🖥"
-                                },
-                            )
-                            .size(22.0)
-                            .color(Color32::WHITE),
-                        )
-                        .fill(screen_bg)
-                        .corner_radius(CornerRadius::ZERO)
-                        .min_size(Vec2::new(58.0, 58.0));
-
-                        if ui
-                            .add(screen_btn)
+                        // Monitor-Kachel
+                        let (mon_rect, mon_resp) =
+                            ui.allocate_exact_size(Vec2::new(66.0, 62.0), Sense::click());
+                        let mon_bg = if screen_active {
+                            ACCENT_BLUE
+                        } else if mon_resp.hovered() {
+                            BG_TILE_HOVER
+                        } else {
+                            BG_TILE
+                        };
+                        ui.painter()
+                            .rect_filled(mon_rect, CornerRadius::ZERO, mon_bg);
+                        draw_monitor_icon(
+                            ui.painter(),
+                            mon_rect.center(),
+                            if screen_active {
+                                Color32::WHITE
+                            } else {
+                                ICON_LIGHT
+                            },
+                        );
+                        if mon_resp
                             .on_hover_text("Bildschirmaufnahme (Vollbild)")
                             .clicked()
                         {
@@ -930,24 +1019,35 @@ impl ScreencraftApp {
                             self.set_status("Modus: Vollbild-Bildschirmaufnahme", false);
                         }
 
+                        // Schmaler Dropdown-Streifen (v) direkt neben dem Monitor
                         let (drop_rect, drop_resp) =
-                            ui.allocate_exact_size(Vec2::new(18.0, 58.0), Sense::click());
+                            ui.allocate_exact_size(Vec2::new(18.0, 62.0), Sense::click());
                         let drop_bg = if screen_active {
                             if drop_resp.hovered() {
-                                ACCENT_BLUE
-                            } else {
                                 ACCENT_BLUE_DARK
+                            } else {
+                                ACCENT_BLUE
                             }
                         } else if drop_resp.hovered() {
-                            BG_HOVER
+                            BG_TILE_HOVER
                         } else {
-                            Color32::from_rgb(48, 56, 68)
+                            BG_TILE
                         };
                         ui.painter()
                             .rect_filled(drop_rect, CornerRadius::ZERO, drop_bg);
-                        draw_down_arrow(ui.painter(), drop_rect.center(), 4.5, Color32::WHITE);
-                        let drop_resp =
-                            drop_resp.on_hover_text("Vollbild oder Rechteck-Bereich wählen");
+                        draw_chevron(
+                            ui.painter(),
+                            drop_rect.center(),
+                            false,
+                            4.0,
+                            if screen_active {
+                                Color32::WHITE
+                            } else {
+                                ICON_LIGHT
+                            },
+                        );
+                        let drop_resp = drop_resp
+                            .on_hover_text("Bildschirm, Alle Bildschirme oder Bereich wählen");
                         let screen_popup_id = ui.make_persistent_id("screen_mode_popup");
                         if drop_resp.clicked() {
                             ui.memory_mut(|m| m.toggle_popup(screen_popup_id));
@@ -959,36 +1059,75 @@ impl ScreencraftApp {
                             &drop_resp,
                             egui::PopupCloseBehavior::CloseOnClick,
                             |ui| {
-                                ui.set_min_width(220.0);
-                                if ui.button("🖥 Vollbild (Monitor)").clicked() {
-                                    self.capture_mode = CaptureMode::ScreenFullscreen;
+                                ui.set_min_width(245.0);
+                                for m in &self.monitors {
+                                    let active = self.monitor_target == MonitorTarget::Single(m.index)
+                                        && self.capture_mode == CaptureMode::ScreenFullscreen;
+                                    if ui
+                                        .selectable_label(
+                                            active,
+                                            format!("Bildschirm {} ({}×{})", m.index + 1, m.width, m.height),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.monitor_target = MonitorTarget::Single(m.index);
+                                        self.capture_mode = CaptureMode::ScreenFullscreen;
+                                    }
                                 }
-                                if ui.button("⛶ Bereich mit Maus markieren").clicked() {
+                                if self.monitors.len() > 1 {
+                                    let (_, _, aw, ah) = combined_monitors_bounds(&self.monitors);
+                                    let all_active = self.monitor_target == MonitorTarget::All
+                                        && self.capture_mode == CaptureMode::ScreenFullscreen;
+                                    if ui
+                                        .selectable_label(
+                                            all_active,
+                                            format!("Alle Bildschirme ({aw}×{ah})"),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.monitor_target = MonitorTarget::All;
+                                        self.capture_mode = CaptureMode::ScreenFullscreen;
+                                    }
+                                }
+                                ui.separator();
+                                if ui.button("Bereich mit Maus markieren").clicked() {
                                     launch_picker = true;
                                 }
-                                if ui.button("⚙ Bereich manuell eingeben...").clicked() {
+                                if ui.button("Bereich manuell eingeben...").clicked() {
                                     self.capture_mode = CaptureMode::ScreenRegion(self.region);
                                     self.show_region_modal = true;
                                 }
+                                ui.separator();
+                                ui.checkbox(
+                                    &mut self.show_red_border,
+                                    "Roten Aufnahmerahmen anzeigen",
+                                );
                             },
                         );
                         if launch_picker {
                             self.start_region_picker(ctx);
                         }
 
-                        // 2) HDMI / Gerät-Modus
+                        // 2) HDMI / Gerät-Kachel
                         let dev_active = self.capture_mode == CaptureMode::Device;
-                        let dev_btn = egui::Button::new(
-                            RichText::new("HDMI")
-                                .size(13.0)
-                                .strong()
-                                .color(Color32::WHITE),
-                        )
-                        .fill(if dev_active { ACCENT_BLUE } else { BG_TILE })
-                        .corner_radius(CornerRadius::ZERO)
-                        .min_size(Vec2::new(62.0, 58.0));
-                        if ui
-                            .add(dev_btn)
+                        let (dev_rect, dev_resp) =
+                            ui.allocate_exact_size(Vec2::new(72.0, 62.0), Sense::click());
+                        let dev_bg = if dev_active {
+                            ACCENT_BLUE
+                        } else if dev_resp.hovered() {
+                            BG_TILE_HOVER
+                        } else {
+                            BG_TILE
+                        };
+                        ui.painter()
+                            .rect_filled(dev_rect, CornerRadius::ZERO, dev_bg);
+                        draw_hdmi_icon(
+                            ui.painter(),
+                            dev_rect.center(),
+                            if dev_active { Color32::WHITE } else { ICON_LIGHT },
+                            dev_bg,
+                        );
+                        if dev_resp
                             .on_hover_text("Geräteaufnahme (Webcam / HDMI-Capture direkt)")
                             .clicked()
                         {
@@ -1003,16 +1142,30 @@ impl ScreencraftApp {
                             }
                         }
 
-                        // 3) Spiel-Preset
+                        // 3) Spiel-Preset-Kachel
                         let game_active = self.capture_mode == CaptureMode::GamePreset;
-                        let game_btn = egui::Button::new(
-                            RichText::new("🎮").size(22.0).color(Color32::WHITE),
-                        )
-                        .fill(if game_active { ACCENT_BLUE } else { BG_TILE })
-                        .corner_radius(CornerRadius::ZERO)
-                        .min_size(Vec2::new(62.0, 58.0));
-                        if ui
-                            .add(game_btn)
+                        let (game_rect, game_resp) =
+                            ui.allocate_exact_size(Vec2::new(72.0, 62.0), Sense::click());
+                        let game_bg = if game_active {
+                            ACCENT_BLUE
+                        } else if game_resp.hovered() {
+                            BG_TILE_HOVER
+                        } else {
+                            BG_TILE
+                        };
+                        ui.painter()
+                            .rect_filled(game_rect, CornerRadius::ZERO, game_bg);
+                        draw_gamepad_icon(
+                            ui.painter(),
+                            game_rect.center(),
+                            if game_active {
+                                Color32::WHITE
+                            } else {
+                                ICON_LIGHT
+                            },
+                            game_bg,
+                        );
+                        if game_resp
                             .on_hover_text("Spiel-Preset (60 FPS Vollbild-Aufnahme)")
                             .clicked()
                         {
@@ -1022,40 +1175,32 @@ impl ScreencraftApp {
                         }
                     });
 
-                    ui.add_space(6.0);
+                    ui.add_space(10.0);
 
-                    // Mittlere Bandicam-Leiste: Webcam PiP (mit ×), Lautsprecher + Balken, Mikrofon + Balken, Maus, T
+                    // === 2) Mittlere Bandicam-Icons (Webcam-Box | Lautsprecher + Balken | Mikrofon + Balken | Maus | T) ===
                     ui.add_enabled_ui(!is_recording, |ui| {
-                        // Webcam-Overlay PiP Button (wie bei Bandicam mit kleinem × wenn aus)
+                        // Webcam PiP Box (dunkel mit rundem Webcam-Icon + ×)
                         let has_cam = self.active_video_device().is_some();
                         let cam_active = self.webcam_pip_enabled && has_cam;
                         let (cam_rect, cam_resp) =
-                            ui.allocate_exact_size(Vec2::new(50.0, 44.0), Sense::click());
+                            ui.allocate_exact_size(Vec2::new(62.0, 48.0), Sense::click());
                         let cam_bg = if cam_active {
                             ACCENT_BLUE_DARK
                         } else if cam_resp.hovered() {
-                            Color32::from_rgb(38, 44, 52)
+                            Color32::from_rgb(32, 36, 44)
                         } else {
-                            Color32::from_rgb(26, 30, 36)
+                            Color32::from_rgb(22, 25, 30)
                         };
                         ui.painter()
-                            .rect_filled(cam_rect, CornerRadius::same(2), cam_bg);
-                        ui.painter().text(
+                            .rect_filled(cam_rect, CornerRadius::same(1), cam_bg);
+                        draw_webcam_icon(
+                            ui.painter(),
                             cam_rect.center(),
-                            Align2::CENTER_CENTER,
-                            "🎥",
-                            FontId::proportional(20.0),
-                            if cam_active { Color32::WHITE } else { TEXT_MUTED },
+                            if cam_active { Color32::WHITE } else { ICON_DIM },
+                            cam_bg,
+                            !cam_active,
+                            ICON_LIGHT,
                         );
-                        if !cam_active {
-                            ui.painter().text(
-                                egui::pos2(cam_rect.right() - 8.0, cam_rect.bottom() - 8.0),
-                                Align2::CENTER_CENTER,
-                                "×",
-                                FontId::proportional(14.0),
-                                TEXT_PRIMARY,
-                            );
-                        }
                         let cam_resp = cam_resp.on_hover_text(
                             "Webcam-Overlay (Bild-im-Bild) ein/aus • Rechtsklick für Einstellungen",
                         );
@@ -1082,41 +1227,24 @@ impl ScreencraftApp {
                             self.show_webcam_modal = true;
                         }
 
-                        // Kleiner Dropdown-Pfeil für Webcam-Einstellungen (Position, Kamera, Größe)
-                        let (cam_drop_rect, cam_drop) =
-                            ui.allocate_exact_size(Vec2::new(12.0, 44.0), Sense::click());
-                        draw_down_arrow(
-                            ui.painter(),
-                            cam_drop_rect.center(),
-                            3.5,
-                            if cam_drop.hovered() { TEXT_PRIMARY } else { TEXT_MUTED },
-                        );
-                        if cam_drop
-                            .on_hover_text("Webcam-Gerät & Position einstellen")
-                            .clicked()
-                        {
-                            self.show_webcam_modal = true;
-                        }
+                        ui.add_space(10.0);
 
-                        ui.add_space(4.0);
-
-                        // Lautsprecher + Echtzeit-Pegelbalken + ▾
+                        // Lautsprecher + Live-Blau-Balken + dünner Pfeil unten
                         ui.vertical(|ui| {
+                            ui.add_space(6.0);
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 2.0;
-                                let sys_col = if self.system_audio_enabled {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                let (sp_rect, sp_resp) =
+                                    ui.allocate_exact_size(Vec2::new(26.0, 32.0), Sense::click());
+                                let sp_col = if self.system_audio_enabled {
                                     STATUS_OK
+                                } else if sp_resp.hovered() {
+                                    Color32::WHITE
                                 } else {
-                                    TEXT_PRIMARY
+                                    ICON_LIGHT
                                 };
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("🔊").size(16.0).color(sys_col),
-                                        )
-                                        .frame(false)
-                                        .min_size(Vec2::new(26.0, 28.0)),
-                                    )
+                                draw_speaker_icon(ui.painter(), sp_rect.center(), sp_col);
+                                if sp_resp
                                     .on_hover_text(
                                         "System-Audio (Pegelanzeige live über Windows WASAPI)",
                                     )
@@ -1135,52 +1263,49 @@ impl ScreencraftApp {
                                 }
                                 draw_vertical_vu_meter(ui, speaker_level, false);
                             });
-                            let (sp_arrow_rect, sp_arrow_resp) =
+                            let (sp_arr_rect, sp_arr_resp) =
                                 ui.allocate_exact_size(Vec2::new(34.0, 12.0), Sense::click());
-                            draw_down_arrow(
+                            draw_chevron(
                                 ui.painter(),
-                                sp_arrow_rect.center(),
+                                sp_arr_rect.center(),
+                                false,
                                 3.5,
-                                if sp_arrow_resp.hovered() {
-                                    TEXT_PRIMARY
+                                if sp_arr_resp.hovered() {
+                                    Color32::WHITE
                                 } else {
-                                    TEXT_MUTED
+                                    ICON_DIM
                                 },
                             );
-                            if sp_arrow_resp
-                                .on_hover_text("Audio-Einstellungen")
-                                .clicked()
-                            {
+                            if sp_arr_resp.on_hover_text("Audio-Einstellungen").clicked() {
                                 self.page = SidebarPage::Video;
                             }
                         });
 
-                        ui.add_space(4.0);
+                        ui.add_space(8.0);
 
-                        // Mikrofon (Vektor-Icon!) + Echtzeit-Sprachpegelbalken + ▾ Gerätewahl
+                        // Mikrofon + Live-Orange-Balken + dünner Pfeil unten (Gerätewahl)
                         let mic_popup_id = ui.make_persistent_id("mic_device_popup");
                         let mut mic_drop_resp: Option<egui::Response> = None;
                         ui.vertical(|ui| {
+                            ui.add_space(6.0);
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 2.0;
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                let (mic_rect, mic_resp) =
+                                    ui.allocate_exact_size(Vec2::new(24.0, 32.0), Sense::click());
                                 let mic_col = if self.mic_enabled {
                                     if mic_level > 0.08 {
-                                        STATUS_OK
+                                        Color32::WHITE
                                     } else {
-                                        TEXT_PRIMARY
+                                        ICON_LIGHT
                                     }
                                 } else {
-                                    TEXT_MUTED
+                                    ICON_DIM
                                 };
+                                draw_mic_icon(ui.painter(), mic_rect.center(), mic_col);
                                 let mic_tip = self
                                     .selected_mic_name()
-                                    .map(|m| {
-                                        format!("Mikrofon ({m}) – Klicken zum Ein-/Ausschalten")
-                                    })
+                                    .map(|m| format!("Mikrofon ({m}) – Klicken zum Ein-/Ausschalten"))
                                     .unwrap_or_else(|| "Kein Mikrofon erkannt".into());
-                                let (mic_rect, mic_resp) =
-                                    ui.allocate_exact_size(Vec2::new(26.0, 28.0), Sense::click());
-                                draw_mic_icon(ui.painter(), mic_rect.center(), mic_col);
                                 if mic_resp.on_hover_text(mic_tip).clicked() {
                                     if self.dshow.audio_devices.is_empty() {
                                         self.set_status("Kein Mikrofon erkannt.", true);
@@ -1198,17 +1323,17 @@ impl ScreencraftApp {
                                 }
                                 draw_vertical_vu_meter(ui, mic_level, true);
                             });
-
                             let (md_rect, drop_btn) =
                                 ui.allocate_exact_size(Vec2::new(34.0, 12.0), Sense::click());
-                            draw_down_arrow(
+                            draw_chevron(
                                 ui.painter(),
                                 md_rect.center(),
+                                false,
                                 3.5,
                                 if drop_btn.hovered() {
-                                    TEXT_PRIMARY
+                                    Color32::WHITE
                                 } else {
-                                    TEXT_MUTED
+                                    ICON_DIM
                                 },
                             );
                             let drop_btn = drop_btn.on_hover_text("Mikrofon auswählen");
@@ -1250,7 +1375,7 @@ impl ScreencraftApp {
                                         }
                                         ui.separator();
                                         if ui
-                                            .selectable_label(!self.mic_enabled, "🔇 Mikrofon stumm")
+                                            .selectable_label(!self.mic_enabled, "Mikrofon stumm")
                                             .clicked()
                                         {
                                             self.mic_enabled = false;
@@ -1269,73 +1394,108 @@ impl ScreencraftApp {
                             }
                         }
 
-                        ui.label(RichText::new("|").size(22.0).color(BORDER_SUBTLE));
+                        ui.add_space(6.0);
 
-                        // Maus / Hotkeys
-                        ui.add(
-                            egui::Button::new(RichText::new("🖱").size(16.0).color(TEXT_MUTED))
-                                .frame(false)
-                                .min_size(Vec2::new(28.0, 40.0)),
-                        )
-                        .on_hover_text(
+                        // Mausklick-Icon
+                        let (mouse_rect, mouse_resp) =
+                            ui.allocate_exact_size(Vec2::new(34.0, 44.0), Sense::click());
+                        draw_mouse_click_icon(
+                            ui.painter(),
+                            mouse_rect.center(),
+                            if mouse_resp.hovered() {
+                                ICON_LIGHT
+                            } else {
+                                ICON_DIM
+                            },
+                        );
+                        mouse_resp.on_hover_text(
                             "Tastenkürzel (bei aktivem Fenster): F12 = REC/Stop • F9 = Pause • F11 = Foto",
                         );
 
-                        ui.label(RichText::new("|").size(22.0).color(BORDER_SUBTLE));
+                        // Vertikale Trennlinie
+                        let (div1, _) =
+                            ui.allocate_exact_size(Vec2::new(8.0, 28.0), Sense::hover());
+                        ui.painter().line_segment(
+                            [
+                                egui::pos2(div1.center().x, div1.top()),
+                                egui::pos2(div1.center().x, div1.bottom()),
+                            ],
+                            Stroke::new(1.0_f32, BORDER_SUBTLE),
+                        );
 
-                        // Text-Overlay (T)
-                        let txt_col = if self.text_overlay_enabled {
+                        // Text-Overlay Serif-T
+                        let (t_rect, t_resp) =
+                            ui.allocate_exact_size(Vec2::new(34.0, 44.0), Sense::click());
+                        let t_col = if self.text_overlay_enabled {
                             ACCENT_BLUE
+                        } else if t_resp.hovered() {
+                            ICON_LIGHT
                         } else {
-                            TEXT_MUTED
+                            ICON_DIM
                         };
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("T").size(18.0).strong().color(txt_col),
-                                )
-                                .frame(false)
-                                .min_size(Vec2::new(28.0, 40.0)),
-                            )
+                        draw_text_t_icon(ui.painter(), t_rect.center(), t_col);
+                        if t_resp
                             .on_hover_text("Text-Overlay / Wasserzeichen konfigurieren")
                             .clicked()
                         {
                             self.show_overlay_popup = !self.show_overlay_popup;
                         }
+
+                        // Vertikale Trennlinie
+                        let (div2, _) =
+                            ui.allocate_exact_size(Vec2::new(8.0, 28.0), Sense::hover());
+                        ui.painter().line_segment(
+                            [
+                                egui::pos2(div2.center().x, div2.top()),
+                                egui::pos2(div2.center().x, div2.bottom()),
+                            ],
+                            Stroke::new(1.0_f32, BORDER_SUBTLE),
+                        );
                     });
 
-                    // Rechts: Timer (falls Aufnahme läuft), Pause, Großer runder REC-Button, Kamera
+                    // === 3) Rechte Bandicam-Steuerung: Pause || | Großer roter REC-Kreis | Kamera ===
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_space(6.0);
-                        let shot_btn = egui::Button::new(
-                            RichText::new("📷").size(18.0).color(TEXT_PRIMARY),
-                        )
-                        .frame(false)
-                        .min_size(Vec2::new(32.0, 44.0));
-                        if ui
-                            .add(shot_btn)
+                        ui.add_space(10.0);
+                        let (cam_shot_rect, shot_resp) =
+                            ui.allocate_exact_size(Vec2::new(34.0, 44.0), Sense::click());
+                        draw_camera_icon(
+                            ui.painter(),
+                            cam_shot_rect.center(),
+                            if shot_resp.hovered() {
+                                Color32::WHITE
+                            } else {
+                                ICON_LIGHT
+                            },
+                            BG_TOOLBAR,
+                        );
+                        if shot_resp
                             .on_hover_text("Screenshot aufnehmen (F11)")
                             .clicked()
                         {
                             self.capture_screenshot();
                         }
 
-                        ui.add_space(2.0);
+                        ui.add_space(8.0);
 
-                        // Großer roter REC-Kreis
+                        // Großer roter REC-Kreis (Bandicam-Signature)
                         let (rec_rect, rec_resp) =
-                            ui.allocate_exact_size(Vec2::new(56.0, 56.0), Sense::click());
+                            ui.allocate_exact_size(Vec2::new(58.0, 58.0), Sense::click());
                         let center = rec_rect.center();
                         let fill = if is_recording {
                             REC_RED_ACTIVE
                         } else if rec_resp.hovered() {
-                            REC_RED.gamma_multiply(1.12)
+                            REC_RED.gamma_multiply(1.1)
                         } else {
                             REC_RED
                         };
-                        ui.painter().circle_filled(center, 26.0, fill);
+                        ui.painter().circle_filled(center, 27.5, fill);
+                        ui.painter().circle_stroke(
+                            center,
+                            27.5,
+                            Stroke::new(1.5_f32, Color32::from_rgb(160, 28, 26)),
+                        );
                         if is_recording {
-                            let sq = egui::Rect::from_center_size(center, Vec2::splat(16.0));
+                            let sq = egui::Rect::from_center_size(center, Vec2::splat(17.0));
                             ui.painter()
                                 .rect_filled(sq, CornerRadius::same(2), Color32::WHITE);
                         } else {
@@ -1343,7 +1503,7 @@ impl ScreencraftApp {
                                 center,
                                 Align2::CENTER_CENTER,
                                 "REC",
-                                FontId::proportional(16.0),
+                                FontId::proportional(17.0),
                                 Color32::WHITE,
                             );
                         }
@@ -1358,14 +1518,15 @@ impl ScreencraftApp {
                             self.toggle_recording();
                         }
 
-                        ui.add_space(2.0);
+                        ui.add_space(8.0);
 
+                        // Pause ||
                         let pause_col = if is_paused {
                             PAUSE_AMBER
                         } else if is_recording && supports_pause {
-                            TEXT_PRIMARY
+                            ICON_LIGHT
                         } else {
-                            Color32::from_rgb(95, 102, 114)
+                            Color32::from_rgb(82, 89, 100)
                         };
                         let (pause_rect, pause_resp) =
                             ui.allocate_exact_size(Vec2::new(28.0, 44.0), Sense::click());
@@ -1384,7 +1545,7 @@ impl ScreencraftApp {
                         }
 
                         if is_recording {
-                            ui.add_space(4.0);
+                            ui.add_space(6.0);
                             let t_col = if is_paused { PAUSE_AMBER } else { REC_RED };
                             ui.label(
                                 RichText::new(format_duration(elapsed))
@@ -1414,23 +1575,35 @@ impl ScreencraftApp {
 
                     let banner = match self.capture_mode {
                         CaptureMode::ScreenRegion(_) => format!(
-                            "Bereich: {}x{} - ({}, {}) - Bildschirm {}",
+                            "Bereich: {}×{} - ({}, {}) - {}",
                             self.region.width,
                             self.region.height,
                             self.region.x,
                             self.region.y,
-                            self.selected_monitor + 1
+                            match self.monitor_target {
+                                MonitorTarget::Single(i) => format!("Bildschirm {}", i + 1),
+                                MonitorTarget::All => "Alle Bildschirme".into(),
+                            }
                         ),
                         CaptureMode::Device => format!(
                             "Gerät: {}",
                             self.active_video_device()
                                 .unwrap_or_else(|| "Keine Kamera".into())
                         ),
-                        _ => self
-                            .monitors
-                            .get(self.selected_monitor)
-                            .map(|m| m.banner_text.clone())
-                            .unwrap_or_else(|| "Bildschirm 1".into()),
+                        _ => match self.monitor_target {
+                            MonitorTarget::Single(idx) => self
+                                .monitors
+                                .get(idx)
+                                .map(|m| m.banner_text.clone())
+                                .unwrap_or_else(|| "Bildschirm 1".into()),
+                            MonitorTarget::All => {
+                                let (ax, ay, aw, ah) = combined_monitors_bounds(&self.monitors);
+                                format!(
+                                    "{aw}x{ah} - ({ax}, {ay}) - Alle Bildschirme ({})",
+                                    self.monitors.len()
+                                )
+                            }
+                        },
                     };
 
                     let mut launch_picker = false;
@@ -1440,31 +1613,57 @@ impl ScreencraftApp {
                             .width(370.0)
                             .show_ui(ui, |ui| {
                                 for m in &self.monitors {
-                                    if ui
-                                        .selectable_label(
-                                            self.selected_monitor == m.index
-                                                && !matches!(
-                                                    self.capture_mode,
-                                                    CaptureMode::ScreenRegion(_)
-                                                ),
-                                            &m.banner_text,
-                                        )
-                                        .clicked()
-                                    {
-                                        self.selected_monitor = m.index;
-                                        if self.capture_mode == CaptureMode::Device {
+                                    let sel = self.monitor_target == MonitorTarget::Single(m.index)
+                                        && !matches!(
+                                            self.capture_mode,
+                                            CaptureMode::ScreenRegion(_)
+                                        );
+                                    if ui.selectable_label(sel, &m.banner_text).clicked() {
+                                        self.monitor_target = MonitorTarget::Single(m.index);
+                                        if self.capture_mode == CaptureMode::Device
+                                            || matches!(
+                                                self.capture_mode,
+                                                CaptureMode::ScreenRegion(_)
+                                            )
+                                        {
                                             self.capture_mode = CaptureMode::ScreenFullscreen;
                                         }
                                     }
                                 }
+                                if self.monitors.len() > 1 {
+                                    let (_, _, aw, ah) = combined_monitors_bounds(&self.monitors);
+                                    let all_sel = self.monitor_target == MonitorTarget::All
+                                        && !matches!(
+                                            self.capture_mode,
+                                            CaptureMode::ScreenRegion(_)
+                                        );
+                                    if ui
+                                        .selectable_label(
+                                            all_sel,
+                                            format!(
+                                                "{aw}x{ah} - Alle Bildschirme ({})",
+                                                self.monitors.len()
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.monitor_target = MonitorTarget::All;
+                                        self.capture_mode = CaptureMode::ScreenFullscreen;
+                                    }
+                                }
                                 ui.separator();
-                                if ui.button("⛶ Bereich mit Maus markieren").clicked() {
+                                if ui.button("Bereich mit Maus markieren").clicked() {
                                     launch_picker = true;
                                 }
-                                if ui.button("⚙ Bereich manuell eingeben...").clicked() {
+                                if ui.button("Bereich manuell eingeben...").clicked() {
                                     self.capture_mode = CaptureMode::ScreenRegion(self.region);
                                     self.show_region_modal = true;
                                 }
+                                ui.separator();
+                                ui.checkbox(
+                                    &mut self.show_red_border,
+                                    "Roten Aufnahmerahmen anzeigen",
+                                );
                             });
                     });
                     if launch_picker {
@@ -1478,6 +1677,7 @@ impl ScreencraftApp {
                             ui.painter(),
                             chev_rect.center(),
                             !self.toolbar_collapsed,
+                            4.2,
                             if chev_resp.hovered() {
                                 TEXT_PRIMARY
                             } else {
@@ -1564,12 +1764,13 @@ impl ScreencraftApp {
                     .inner_margin(Margin::symmetric(0, 12)),
             )
             .show(ctx, |ui| {
+                let tr = strings(self.lang);
                 let nav_items = [
-                    (SidebarPage::Start, "🏠   Start"),
-                    (SidebarPage::Allgemein, "⚙   Allgemein"),
-                    (SidebarPage::Video, "🎬   Video"),
-                    (SidebarPage::Bild, "🖼   Bild"),
-                    (SidebarPage::Ueber, "ℹ   Über Screencraft"),
+                    (SidebarPage::Start, format!("🏠   {}", tr.nav_start)),
+                    (SidebarPage::Allgemein, format!("⚙   {}", tr.nav_general)),
+                    (SidebarPage::Video, format!("🎬   {}", tr.nav_video)),
+                    (SidebarPage::Bild, format!("🖼   {}", tr.nav_image)),
+                    (SidebarPage::Ueber, format!("ℹ   {}", tr.nav_about)),
                 ];
 
                 for (target, label) in nav_items {
@@ -1600,7 +1801,7 @@ impl ScreencraftApp {
                     ui.painter().text(
                         egui::pos2(rect.left() + 18.0, rect.center().y),
                         Align2::LEFT_CENTER,
-                        label,
+                        &label,
                         FontId::proportional(13.5),
                         text_col,
                     );
@@ -1634,14 +1835,15 @@ impl ScreencraftApp {
     }
 
     fn render_start_page(&mut self, ui: &mut egui::Ui) {
+        let tr = strings(self.lang);
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             ui.add_space(8.0);
             let tabs = [
-                (StartTab::Aufnahme, "Aufnahme"),
-                (StartTab::Videos, "Videos"),
-                (StartTab::Bilder, "Bilder"),
-                (StartTab::Audios, "Audios"),
+                (StartTab::Aufnahme, tr.tab_capture),
+                (StartTab::Videos, tr.tab_videos),
+                (StartTab::Bilder, tr.tab_images),
+                (StartTab::Audios, tr.tab_audios),
             ];
             for (i, (tab, title)) in tabs.into_iter().enumerate() {
                 if i > 0 {
@@ -1721,11 +1923,14 @@ impl ScreencraftApp {
                 ui.heading(RichText::new("Live-Aufnahmestatus").color(TEXT_PRIMARY));
                 ui.add_space(10.0);
 
-                let monitor_text = self
-                    .monitors
-                    .get(self.selected_monitor)
-                    .map(|m| m.banner_text.as_str())
-                    .unwrap_or("Standard-Bildschirm");
+                let monitor_text = match self.monitor_target {
+                    MonitorTarget::Single(idx) => self
+                        .monitors
+                        .get(idx)
+                        .map(|m| m.banner_text.clone())
+                        .unwrap_or_else(|| "Standard-Bildschirm".into()),
+                    MonitorTarget::All => format!("Alle Bildschirme ({})", self.monitors.len()),
+                };
 
                 egui::Grid::new("live_status_grid")
                     .num_columns(2)
@@ -1901,6 +2106,7 @@ impl ScreencraftApp {
             ui.add_space(6.0);
         }
 
+        let tr = strings(self.lang);
         ScrollArea::vertical()
             .id_salt("media_list_scroll")
             .max_height(list_height)
@@ -1910,10 +2116,7 @@ impl ScreencraftApp {
                 if self.entries.is_empty() {
                     ui.add_space(28.0);
                     ui.vertical_centered(|ui| {
-                        ui.label(
-                            RichText::new("Noch keine Dateien in dieser Kategorie.")
-                                .color(TEXT_MUTED),
-                        );
+                        ui.label(RichText::new(tr.empty_category).color(TEXT_MUTED));
                     });
                     return;
                 }
@@ -1969,10 +2172,15 @@ impl ScreencraftApp {
 
         ui.separator();
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let sort_txt = match self.sort_order {
+                SortOrder::Datum => tr.sort_date,
+                SortOrder::Name => tr.sort_name,
+                SortOrder::Groesse => tr.sort_size,
+            };
             if ui
                 .add(
                     egui::Button::new(
-                        RichText::new(format!("☰ {}", self.sort_order.label()))
+                        RichText::new(format!("☰ {sort_txt}"))
                             .size(11.5)
                             .color(TEXT_MUTED),
                     )
@@ -2001,7 +2209,7 @@ impl ScreencraftApp {
             if cols[0]
                 .add_enabled(
                     has_sel,
-                    egui::Button::new("Abspielen")
+                    egui::Button::new(tr.btn_play)
                         .corner_radius(CornerRadius::ZERO)
                         .min_size(Vec2::new(cols[0].available_width(), 30.0)),
                 )
@@ -2017,7 +2225,7 @@ impl ScreencraftApp {
             if cols[1]
                 .add_enabled(
                     has_sel && is_video,
-                    egui::Button::new("Bearbeiten")
+                    egui::Button::new(tr.btn_edit)
                         .corner_radius(CornerRadius::ZERO)
                         .min_size(Vec2::new(cols[1].available_width(), 30.0)),
                 )
@@ -2029,7 +2237,7 @@ impl ScreencraftApp {
 
             if cols[2]
                 .add(
-                    egui::Button::new("Ordner öffnen")
+                    egui::Button::new(tr.btn_open_folder)
                         .corner_radius(CornerRadius::ZERO)
                         .min_size(Vec2::new(cols[2].available_width(), 30.0)),
                 )
@@ -2041,7 +2249,7 @@ impl ScreencraftApp {
             if cols[3]
                 .add_enabled(
                     has_sel,
-                    egui::Button::new("Löschen")
+                    egui::Button::new(tr.btn_delete)
                         .corner_radius(CornerRadius::ZERO)
                         .min_size(Vec2::new(cols[3].available_width(), 30.0)),
                 )
@@ -2062,7 +2270,8 @@ impl ScreencraftApp {
     }
 
     fn render_general_page(&mut self, ui: &mut egui::Ui) {
-        ui.heading(RichText::new("Allgemeine Einstellungen").color(TEXT_PRIMARY));
+        let tr = strings(self.lang);
+        ui.heading(RichText::new(tr.general_title).color(TEXT_PRIMARY));
         ui.add_space(10.0);
 
         Frame::default()
@@ -2072,17 +2281,39 @@ impl ScreencraftApp {
             .inner_margin(Margin::same(14))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.label(RichText::new("Ausgabeordner").strong().color(TEXT_PRIMARY));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(tr.language_label).strong().color(TEXT_PRIMARY));
+                    ui.add_space(10.0);
+                    for l in Language::ALL {
+                        if ui.selectable_label(self.lang == l, l.name()).clicked() {
+                            self.lang = l;
+                            self.set_status(strings(l).footer_tip, false);
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                ui.checkbox(&mut self.show_red_border, tr.red_border_label);
+            });
+
+        ui.add_space(10.0);
+        Frame::default()
+            .fill(BG_CARD)
+            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(Margin::same(14))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(RichText::new(tr.output_folder).strong().color(TEXT_PRIMARY));
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(self.output_dir.to_string_lossy().to_string()).color(TEXT_MUTED),
                 );
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Ordner wählen...").clicked() {
+                    if ui.button(tr.choose_folder).clicked() {
                         self.choose_output_dir();
                     }
-                    if ui.button("Im Explorer öffnen").clicked() {
+                    if ui.button(tr.open_explorer).clicked() {
                         self.open_output_dir();
                     }
                 });
@@ -2151,9 +2382,10 @@ impl ScreencraftApp {
     }
 
     fn render_video_page(&mut self, ui: &mut egui::Ui) {
+        let tr = strings(self.lang);
         let locked = self.session.is_some();
         let mic_level = self.audio_monitor.mic_level();
-        ui.heading(RichText::new("Video, Webcam, Mikrofon & Kompression").color(TEXT_PRIMARY));
+        ui.heading(RichText::new(tr.video_title).color(TEXT_PRIMARY));
         ui.add_space(8.0);
 
         ScrollArea::vertical().id_salt("video_settings_scroll").show(ui, |ui| {
@@ -2345,7 +2577,8 @@ impl ScreencraftApp {
     }
 
     fn render_image_page(&mut self, ui: &mut egui::Ui) {
-        ui.heading(RichText::new("Bildschirmfoto (Screenshot)").color(TEXT_PRIMARY));
+        let tr = strings(self.lang);
+        ui.heading(RichText::new(tr.image_title).color(TEXT_PRIMARY));
         ui.add_space(10.0);
 
         Frame::default()
@@ -2368,7 +2601,8 @@ impl ScreencraftApp {
     }
 
     fn render_about_page(&self, ui: &mut egui::Ui) {
-        ui.heading(RichText::new("Über Screencraft").color(TEXT_PRIMARY));
+        let tr = strings(self.lang);
+        ui.heading(RichText::new(tr.about_title).color(TEXT_PRIMARY));
         ui.add_space(10.0);
 
         Frame::default()
@@ -2498,9 +2732,7 @@ impl ScreencraftApp {
         if self.show_region_modal {
             let mut open = self.show_region_modal;
             let mut start_mouse_pick = false;
-            let mon = self.monitors.get(self.selected_monitor).cloned();
-            let max_w = mon.as_ref().map(|m| m.width).unwrap_or(1920);
-            let max_h = mon.as_ref().map(|m| m.height).unwrap_or(1080);
+            let (_, _, max_w, max_h) = self.target_bounds();
 
             egui::Window::new("Rechteck-Aufnahmebereich")
                 .open(&mut open)
@@ -2683,6 +2915,8 @@ impl ScreencraftApp {
 
 impl eframe::App for ScreencraftApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.sync_border_overlay();
+
         if self.region_picker.is_some() {
             self.render_region_picker(ctx);
             return;
@@ -2722,105 +2956,6 @@ impl eframe::App for ScreencraftApp {
             });
 
         self.render_modals(ctx);
-    }
-}
-
-/// Zeichnet ein scharfes Vektor-Dreieck nach unten (Dropdown-Indikator).
-fn draw_down_arrow(painter: &egui::Painter, center: egui::Pos2, half: f32, color: Color32) {
-    let pts = vec![
-        egui::pos2(center.x - half, center.y - half * 0.45),
-        egui::pos2(center.x + half, center.y - half * 0.45),
-        egui::pos2(center.x, center.y + half * 0.65),
-    ];
-    painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
-}
-
-/// Zeichnet ein scharfes Vektor-Mikrofon-Icon (Kapsel + Bügel + Fuß).
-fn draw_mic_icon(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
-    let cap = egui::Rect::from_center_size(
-        egui::pos2(center.x, center.y - 3.0),
-        Vec2::new(6.0, 10.0),
-    );
-    painter.rect_filled(cap, CornerRadius::same(3), color);
-    let st = Stroke::new(1.5_f32, color);
-    // U-Bügel um die Kapsel
-    let r = 5.5_f32;
-    let cy = center.y - 1.5;
-    let pts: Vec<egui::Pos2> = (0..=8)
-        .map(|i| {
-            let angle = std::f32::consts::PI * (i as f32 / 8.0);
-            egui::pos2(center.x + angle.cos() * r, cy + angle.sin() * r)
-        })
-        .collect();
-    painter.add(egui::Shape::line(pts, st));
-    // Ständer & Fuß
-    painter.line_segment(
-        [egui::pos2(center.x, cy + r), egui::pos2(center.x, cy + r + 3.5)],
-        st,
-    );
-    painter.line_segment(
-        [
-            egui::pos2(center.x - 4.0, cy + r + 3.5),
-            egui::pos2(center.x + 4.0, cy + r + 3.5),
-        ],
-        st,
-    );
-}
-
-/// Zeichnet einen scharfen Vektor-Chevron (^ oder v).
-fn draw_chevron(painter: &egui::Painter, center: egui::Pos2, up: bool, color: Color32) {
-    let dy = if up { 2.5_f32 } else { -2.5_f32 };
-    let st = Stroke::new(1.6_f32, color);
-    let pts = vec![
-        egui::pos2(center.x - 4.5, center.y + dy),
-        egui::pos2(center.x, center.y - dy),
-        egui::pos2(center.x + 4.5, center.y + dy),
-    ];
-    painter.add(egui::Shape::line(pts, st));
-}
-
-/// Zeichnet zwei scharfe Pause-Balken (||).
-fn draw_pause_icon(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
-    let left = egui::Rect::from_center_size(
-        egui::pos2(center.x - 4.0, center.y),
-        Vec2::new(4.0, 15.0),
-    );
-    let right = egui::Rect::from_center_size(
-        egui::pos2(center.x + 4.0, center.y),
-        Vec2::new(4.0, 15.0),
-    );
-    painter.rect_filled(left, CornerRadius::same(1), color);
-    painter.rect_filled(right, CornerRadius::same(1), color);
-}
-
-/// Zeichnet den vertikalen Bandicam-Pegelbalken neben Lautsprecher & Mikrofon.
-fn draw_vertical_vu_meter(ui: &mut egui::Ui, level: f32, warm_orange: bool) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(6.0, 28.0), Sense::hover());
-    let segments = 7;
-    let gap = 1.5_f32;
-    let seg_h = (rect.height() - gap * (segments as f32 - 1.0)) / segments as f32;
-    let lit = ((level * segments as f32).ceil() as usize).min(segments);
-
-    for i in 0..segments {
-        // Von unten nach oben zeichnen
-        let from_bottom = i;
-        let y_top = rect.bottom() - (from_bottom as f32 + 1.0) * seg_h - from_bottom as f32 * gap;
-        let seg_rect = egui::Rect::from_min_size(
-            egui::pos2(rect.left(), y_top),
-            Vec2::new(rect.width(), seg_h),
-        );
-        let color = if i < lit {
-            if i >= segments - 1 {
-                REC_RED
-            } else if warm_orange {
-                PAUSE_AMBER
-            } else {
-                ACCENT_BLUE
-            }
-        } else {
-            Color32::from_rgb(35, 41, 49)
-        };
-        ui.painter().rect_filled(seg_rect, CornerRadius::ZERO, color);
     }
 }
 
