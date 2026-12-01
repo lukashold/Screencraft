@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod audio_meter;
 mod recorder;
 
+use audio_meter::AudioMonitor;
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, RichText,
     ScrollArea, Sense, Stroke, Vec2,
@@ -10,8 +12,10 @@ use recorder::{
     detect_dshow_devices, detect_monitors, ffmpeg_available, lossless_trim_video,
     start_audio_recording, start_recording, take_screenshot_area, CaptureMode, DshowDevices,
     MonitorInfo, RecordConfig, RecordingSession, RegionRect, ShotFormat, VideoCodec,
+    WebcamCorner, WebcamOverlayConfig,
 };
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 // Bandicam-inspiriertes Farbschema
@@ -110,11 +114,18 @@ struct ScreencraftApp {
     selected_video: Option<usize>,
     mic_enabled: bool,
     system_audio_enabled: bool,
+    webcam_pip_enabled: bool,
+    webcam_corner: WebcamCorner,
+    webcam_size_pct: u32,
     text_overlay_enabled: bool,
     overlay_text: String,
+
     show_overlay_popup: bool,
     show_region_modal: bool,
     show_timer_modal: bool,
+    show_webcam_modal: bool,
+
+    audio_monitor: AudioMonitor,
 
     capture_mode: CaptureMode,
     region: RegionRect,
@@ -173,10 +184,14 @@ impl ScreencraftApp {
         } else {
             Some(0)
         };
+        let initial_mic_name = selected_audio
+            .and_then(|i| dshow.audio_devices.get(i))
+            .map(String::as_str);
+        let audio_monitor = AudioMonitor::new(initial_mic_name);
 
         let status = if ffmpeg_ok {
             StatusMessage {
-                text: "Wie Sie Bildschirm, Webcam, Mikrofon und Spiele kompakt aufnehmen".into(),
+                text: "So nehmen Sie gleichzeitig Ihr Gesicht, Mikrofon und den Computerbildschirm auf".into(),
                 is_error: false,
             }
         } else {
@@ -196,13 +211,18 @@ impl ScreencraftApp {
             dshow,
             selected_audio,
             selected_video,
-            mic_enabled: false,
+            mic_enabled: selected_audio.is_some(),
             system_audio_enabled: false,
+            webcam_pip_enabled: false,
+            webcam_corner: WebcamCorner::BottomRight,
+            webcam_size_pct: 22,
             text_overlay_enabled: false,
             overlay_text: "Screencraft".into(),
             show_overlay_popup: false,
             show_region_modal: false,
             show_timer_modal: false,
+            show_webcam_modal: false,
+            audio_monitor,
             capture_mode: CaptureMode::ScreenFullscreen,
             region: default_region,
             output_dir: default_dir,
@@ -247,15 +267,20 @@ impl ScreencraftApp {
         if self.selected_video.is_some_and(|i| i >= self.dshow.video_devices.len()) {
             self.selected_video = self.dshow.video_devices.first().map(|_| 0);
         }
+        let mic_name = self.selected_mic_name();
+        self.audio_monitor.switch_mic(mic_name.as_deref());
         self.ffmpeg_ok = ffmpeg_available();
+    }
+
+    fn selected_mic_name(&self) -> Option<String> {
+        self.selected_audio
+            .and_then(|i| self.dshow.audio_devices.get(i))
+            .cloned()
     }
 
     fn active_audio_device(&self) -> Option<String> {
         if self.mic_enabled {
-            return self
-                .selected_audio
-                .and_then(|i| self.dshow.audio_devices.get(i))
-                .cloned();
+            return self.selected_mic_name();
         }
         if self.system_audio_enabled {
             return self
@@ -278,6 +303,18 @@ impl ScreencraftApp {
         self.selected_video
             .and_then(|i| self.dshow.video_devices.get(i))
             .cloned()
+    }
+
+    fn active_webcam_pip(&self) -> Option<WebcamOverlayConfig> {
+        if !self.webcam_pip_enabled || self.capture_mode == CaptureMode::Device {
+            return None;
+        }
+        let device_name = self.active_video_device()?;
+        Some(WebcamOverlayConfig {
+            device_name,
+            position: self.webcam_corner,
+            width_percent: self.webcam_size_pct,
+        })
     }
 
     fn refresh_entries(&mut self) {
@@ -331,7 +368,9 @@ impl ScreencraftApp {
 
         match self.sort_order {
             SortOrder::Datum => list.sort_by(|a, b| b.modified.cmp(&a.modified)),
-            SortOrder::Name => list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+            SortOrder::Name => {
+                list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            }
             SortOrder::Groesse => list.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes)),
         }
 
@@ -377,6 +416,9 @@ impl ScreencraftApp {
             other => other,
         };
 
+        let webcam_pip = self.active_webcam_pip();
+        let has_cam_pip = webcam_pip.is_some();
+
         let config = RecordConfig {
             monitor_index: self.selected_monitor,
             output_dir: self.output_dir.clone(),
@@ -386,6 +428,7 @@ impl ScreencraftApp {
             capture_mode: effective_mode,
             audio_device: self.active_audio_device(),
             video_device: self.active_video_device(),
+            webcam_pip,
             overlay_text: if self.text_overlay_enabled {
                 Some(self.overlay_text.clone())
             } else {
@@ -395,14 +438,21 @@ impl ScreencraftApp {
 
         match start_recording(config) {
             Ok(session) => {
-                let audio_note = if self.active_audio_device().is_some() {
-                    " + Audio"
+                let mut extras = Vec::new();
+                if self.active_audio_device().is_some() {
+                    extras.push("Mikrofon");
+                }
+                if has_cam_pip {
+                    extras.push("Webcam-PiP");
+                }
+                let extra_txt = if extras.is_empty() {
+                    String::new()
                 } else {
-                    ""
+                    format!(" + {}", extras.join(" + "))
                 };
                 self.set_status(
                     format!(
-                        "Aufnahme läuft ({}{audio_note}, {} FPS, CRF {})...",
+                        "Aufnahme läuft ({}{extra_txt}, {} FPS, CRF {})...",
                         self.codec.short_label(),
                         self.fps,
                         self.crf
@@ -422,12 +472,11 @@ impl ScreencraftApp {
             self.toggle_recording();
             return;
         }
-        let Some(dev) = self
-            .selected_audio
-            .and_then(|i| self.dshow.audio_devices.get(i))
-            .cloned()
-        else {
-            self.set_status("Kein Mikrofon-/Audiogerät für reine Audioaufnahme gefunden.", true);
+        let Some(dev) = self.selected_mic_name() else {
+            self.set_status(
+                "Kein Mikrofon-/Audiogerät für reine Audioaufnahme gefunden.",
+                true,
+            );
             return;
         };
 
@@ -445,7 +494,12 @@ impl ScreencraftApp {
             CaptureMode::ScreenRegion(_) => Some(self.region),
             _ => None,
         };
-        match take_screenshot_area(self.selected_monitor, &self.output_dir, self.shot_format, region) {
+        match take_screenshot_area(
+            self.selected_monitor,
+            &self.output_dir,
+            self.shot_format,
+            region,
+        ) {
             Ok(path) => {
                 self.start_tab = StartTab::Bilder;
                 self.refresh_entries();
@@ -596,7 +650,10 @@ impl ScreencraftApp {
                         {
                             self.refresh_devices();
                             self.refresh_entries();
-                            self.set_status("Monitore, Audio/Video-Geräte und Liste aktualisiert.", false);
+                            self.set_status(
+                                "Monitore, Audio/Video-Geräte und Liste aktualisiert.",
+                                false,
+                            );
                         }
                     });
                 });
@@ -615,6 +672,9 @@ impl ScreencraftApp {
             .as_ref()
             .map(|s| s.elapsed())
             .unwrap_or(Duration::ZERO);
+
+        let mic_level = self.audio_monitor.mic_level();
+        let speaker_level = self.audio_monitor.speaker_level();
 
         egui::TopBottomPanel::top("action_toolbar")
             .frame(
@@ -636,17 +696,19 @@ impl ScreencraftApp {
 
                     ui.add_enabled_ui(!is_recording, |ui| {
                         let screen_btn = egui::Button::new(
-                            RichText::new(if matches!(self.capture_mode, CaptureMode::ScreenRegion(_)) {
-                                "⛶"
-                            } else {
-                                "🖥"
-                            })
+                            RichText::new(
+                                if matches!(self.capture_mode, CaptureMode::ScreenRegion(_)) {
+                                    "⛶"
+                                } else {
+                                    "🖥"
+                                },
+                            )
                             .size(22.0)
                             .color(Color32::WHITE),
                         )
                         .fill(screen_bg)
                         .corner_radius(CornerRadius::ZERO)
-                        .min_size(Vec2::new(60.0, 58.0));
+                        .min_size(Vec2::new(58.0, 58.0));
 
                         if ui
                             .add(screen_btn)
@@ -657,7 +719,6 @@ impl ScreencraftApp {
                             self.set_status("Modus: Vollbild-Bildschirmaufnahme", false);
                         }
 
-                        // Schmaler Dropdown-Streifen neben dem Monitor-Button (wie bei Bandicam)
                         let drop_resp = ui
                             .add(
                                 egui::Button::new(
@@ -693,17 +754,20 @@ impl ScreencraftApp {
                             },
                         );
 
-                        // 2) HDMI / Gerät-Modus (Webcam / Capture Card via dshow)
+                        // 2) HDMI / Gerät-Modus
                         let dev_active = self.capture_mode == CaptureMode::Device;
                         let dev_btn = egui::Button::new(
-                            RichText::new("HDMI\n📷").size(12.0).strong().color(Color32::WHITE),
+                            RichText::new("HDMI")
+                                .size(13.0)
+                                .strong()
+                                .color(Color32::WHITE),
                         )
                         .fill(if dev_active { ACCENT_BLUE } else { BG_TILE })
                         .corner_radius(CornerRadius::ZERO)
-                        .min_size(Vec2::new(66.0, 58.0));
+                        .min_size(Vec2::new(62.0, 58.0));
                         if ui
                             .add(dev_btn)
-                            .on_hover_text("Geräteaufnahme (Webcam / HDMI-Capture via DirectShow)")
+                            .on_hover_text("Geräteaufnahme (Webcam / HDMI-Capture direkt)")
                             .clicked()
                         {
                             self.capture_mode = CaptureMode::Device;
@@ -717,14 +781,14 @@ impl ScreencraftApp {
                             }
                         }
 
-                        // 3) Spiel-Aufnahme-Preset (60 FPS + schnelles Encoding)
+                        // 3) Spiel-Preset
                         let game_active = self.capture_mode == CaptureMode::GamePreset;
                         let game_btn = egui::Button::new(
                             RichText::new("🎮").size(22.0).color(Color32::WHITE),
                         )
                         .fill(if game_active { ACCENT_BLUE } else { BG_TILE })
                         .corner_radius(CornerRadius::ZERO)
-                        .min_size(Vec2::new(66.0, 58.0));
+                        .min_size(Vec2::new(62.0, 58.0));
                         if ui
                             .add(game_btn)
                             .on_hover_text("Spiel-Preset (60 FPS Vollbild-Aufnahme)")
@@ -738,153 +802,258 @@ impl ScreencraftApp {
 
                     ui.add_space(6.0);
 
-                    // Mittlere 5 Schnell-Icons wie bei Bandicam
+                    // Mittlere Bandicam-Leiste: Webcam PiP (mit ×), Lautsprecher + Balken, Mikrofon + Balken, Maus, T
                     ui.add_enabled_ui(!is_recording, |ui| {
-                        // 1. Webcam/Gerät-Wähler
-                        let cam_col = if self.capture_mode == CaptureMode::Device {
-                            ACCENT_BLUE
-                        } else if self.active_video_device().is_some() {
-                            TEXT_PRIMARY
+                        // Webcam-Overlay PiP Button (wie bei Bandicam mit kleinem × wenn aus)
+                        let has_cam = self.active_video_device().is_some();
+                        let cam_active = self.webcam_pip_enabled && has_cam;
+                        let (cam_rect, cam_resp) =
+                            ui.allocate_exact_size(Vec2::new(50.0, 44.0), Sense::click());
+                        let cam_bg = if cam_active {
+                            ACCENT_BLUE_DARK
+                        } else if cam_resp.hovered() {
+                            Color32::from_rgb(38, 44, 52)
                         } else {
-                            TEXT_MUTED
+                            Color32::from_rgb(26, 30, 36)
                         };
-                        let cam_resp = ui
-                            .add(
-                                egui::Button::new(RichText::new("🎥").size(17.0).color(cam_col))
-                                    .fill(Color32::from_rgb(30, 34, 40))
-                                    .min_size(Vec2::new(40.0, 40.0))
-                                    .corner_radius(CornerRadius::same(3)),
-                            )
-                            .on_hover_text("Webcam / Videogerät auswählen");
-                        let cam_popup_id = ui.make_persistent_id("cam_device_popup");
-                        if cam_resp.clicked() {
-                            ui.memory_mut(|m| m.toggle_popup(cam_popup_id));
-                        }
-                        egui::popup_below_widget(
-                            ui,
-                            cam_popup_id,
-                            &cam_resp,
-                            egui::PopupCloseBehavior::CloseOnClick,
-                            |ui| {
-                                ui.set_min_width(220.0);
-                                if self.dshow.video_devices.is_empty() {
-                                    ui.label("Keine Kamera erkannt.");
-                                } else {
-                                    for (i, name) in self.dshow.video_devices.iter().enumerate() {
-                                        if ui
-                                            .selectable_label(self.selected_video == Some(i), name)
-                                            .clicked()
-                                        {
-                                            self.selected_video = Some(i);
-                                            self.capture_mode = CaptureMode::Device;
-                                        }
-                                    }
-                                }
-                            },
+                        ui.painter()
+                            .rect_filled(cam_rect, CornerRadius::same(2), cam_bg);
+                        ui.painter().text(
+                            cam_rect.center(),
+                            Align2::CENTER_CENTER,
+                            "🎥",
+                            FontId::proportional(20.0),
+                            if cam_active { Color32::WHITE } else { TEXT_MUTED },
                         );
-
-                        // 2. System-Audio (falls Loopback/Stereomix vorhanden)
-                        let sys_col = if self.system_audio_enabled {
-                            STATUS_OK
-                        } else {
-                            TEXT_MUTED
-                        };
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("🔊").size(17.0).color(sys_col))
-                                    .frame(false)
-                                    .min_size(Vec2::new(34.0, 40.0)),
-                            )
-                            .on_hover_text("System-Audio (erfordert Windows Stereomix / Loopback)")
-                            .clicked()
-                        {
-                            self.system_audio_enabled = !self.system_audio_enabled;
-                            if self.system_audio_enabled && self.active_audio_device().is_none() {
-                                self.system_audio_enabled = false;
-                                self.set_status(
-                                    "Kein System-Loopback/Stereomix aktiv – nutze 🎙 für Mikrofon.",
-                                    true,
-                                );
-                            }
+                        if !cam_active {
+                            ui.painter().text(
+                                egui::pos2(cam_rect.right() - 8.0, cam_rect.bottom() - 8.0),
+                                Align2::CENTER_CENTER,
+                                "×",
+                                FontId::proportional(14.0),
+                                TEXT_PRIMARY,
+                            );
                         }
-
-                        // 3. Mikrofon-Toggle + Dropdown
-                        let mic_col = if self.mic_enabled {
-                            STATUS_OK
-                        } else {
-                            TEXT_MUTED
-                        };
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("🎙").size(17.0).color(mic_col))
-                                    .frame(false)
-                                    .min_size(Vec2::new(28.0, 40.0)),
-                            )
-                            .on_hover_text("Mikrofon in Aufnahme einbinden (An/Aus)")
-                            .clicked()
-                        {
-                            if self.dshow.audio_devices.is_empty() {
-                                self.set_status("Kein Mikrofon erkannt.", true);
+                        let cam_resp = cam_resp.on_hover_text(
+                            "Webcam-Overlay (Bild-im-Bild) ein/aus • Rechtsklick für Einstellungen",
+                        );
+                        if cam_resp.clicked() {
+                            if !has_cam {
+                                self.set_status("Keine Webcam erkannt (prüfe ↻).", true);
                             } else {
-                                self.mic_enabled = !self.mic_enabled;
+                                self.webcam_pip_enabled = !self.webcam_pip_enabled;
                                 self.set_status(
-                                    if self.mic_enabled {
-                                        "Mikrofon-Aufnahme aktiviert."
+                                    if self.webcam_pip_enabled {
+                                        format!(
+                                            "Webcam-Overlay aktiv ({}, {}%).",
+                                            self.webcam_corner.label(),
+                                            self.webcam_size_pct
+                                        )
                                     } else {
-                                        "Mikrofon-Aufnahme deaktiviert."
+                                        "Webcam-Overlay deaktiviert.".into()
                                     },
                                     false,
                                 );
                             }
                         }
-                        let mic_drop = ui
+                        if cam_resp.secondary_clicked() {
+                            self.show_webcam_modal = true;
+                        }
+
+                        // Kleiner Dropdown-Pfeil für Webcam-Einstellungen (Position, Kamera, Größe)
+                        let cam_drop = ui
                             .add(
                                 egui::Button::new(RichText::new("▾").size(10.0).color(TEXT_MUTED))
                                     .frame(false)
-                                    .min_size(Vec2::new(14.0, 40.0)),
+                                    .min_size(Vec2::new(12.0, 44.0)),
                             )
-                            .on_hover_text("Mikrofon-Gerät wählen");
-                        let mic_popup_id = ui.make_persistent_id("mic_device_popup");
-                        if mic_drop.clicked() {
-                            ui.memory_mut(|m| m.toggle_popup(mic_popup_id));
+                            .on_hover_text("Webcam-Gerät & Position einstellen");
+                        if cam_drop.clicked() {
+                            self.show_webcam_modal = true;
                         }
-                        egui::popup_below_widget(
-                            ui,
-                            mic_popup_id,
-                            &mic_drop,
-                            egui::PopupCloseBehavior::CloseOnClick,
-                            |ui| {
-                                ui.set_min_width(240.0);
-                                if self.dshow.audio_devices.is_empty() {
-                                    ui.label("Keine Audiogeräte gefunden.");
+
+                        ui.add_space(4.0);
+
+                        // Lautsprecher + Echtzeit-Pegelbalken + ▾
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                let sys_col = if self.system_audio_enabled {
+                                    STATUS_OK
                                 } else {
-                                    for (i, dev) in self.dshow.audio_devices.iter().enumerate() {
-                                        if ui
-                                            .selectable_label(self.selected_audio == Some(i), dev)
-                                            .clicked()
-                                        {
-                                            self.selected_audio = Some(i);
-                                            self.mic_enabled = true;
-                                        }
+                                    TEXT_PRIMARY
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("🔊").size(16.0).color(sys_col),
+                                        )
+                                        .frame(false)
+                                        .min_size(Vec2::new(26.0, 28.0)),
+                                    )
+                                    .on_hover_text(
+                                        "System-Audio (Pegelanzeige live über Windows WASAPI)",
+                                    )
+                                    .clicked()
+                                {
+                                    self.system_audio_enabled = !self.system_audio_enabled;
+                                    if self.system_audio_enabled
+                                        && self.active_audio_device().is_none()
+                                    {
+                                        self.system_audio_enabled = false;
+                                        self.set_status(
+                                            "Für System-Audio-Aufnahme Windows-Stereomix aktivieren (Pegelanzeige läuft bereits live).",
+                                            true,
+                                        );
                                     }
                                 }
-                            },
-                        );
+                                draw_vertical_vu_meter(ui, speaker_level, false);
+                            });
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("▾").size(10.0).color(TEXT_MUTED),
+                                    )
+                                    .frame(false)
+                                    .min_size(Vec2::new(34.0, 10.0)),
+                                )
+                                .on_hover_text("Audio-Einstellungen")
+                                .clicked()
+                            {
+                                self.page = SidebarPage::Video;
+                            }
+                        });
 
-                        // Trennstrich
+                        ui.add_space(4.0);
+
+                        // Mikrofon + Echtzeit-Sprachpegelbalken + ▾ Gerätewahl
+                        let mic_popup_id = ui.make_persistent_id("mic_device_popup");
+                        let mut mic_drop_resp: Option<egui::Response> = None;
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                let mic_col = if self.mic_enabled {
+                                    if mic_level > 0.08 {
+                                        STATUS_OK
+                                    } else {
+                                        TEXT_PRIMARY
+                                    }
+                                } else {
+                                    TEXT_MUTED
+                                };
+                                let mic_tip = self
+                                    .selected_mic_name()
+                                    .map(|m| format!("Mikrofon ({m}) – Klicken zum Ein-/Ausschalten"))
+                                    .unwrap_or_else(|| "Kein Mikrofon erkannt".into());
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("🎙").size(16.0).color(mic_col),
+                                        )
+                                        .frame(false)
+                                        .min_size(Vec2::new(26.0, 28.0)),
+                                    )
+                                    .on_hover_text(mic_tip)
+                                    .clicked()
+                                {
+                                    if self.dshow.audio_devices.is_empty() {
+                                        self.set_status("Kein Mikrofon erkannt.", true);
+                                    } else {
+                                        self.mic_enabled = !self.mic_enabled;
+                                        self.set_status(
+                                            if self.mic_enabled {
+                                                "Mikrofon-Aufnahme aktiviert."
+                                            } else {
+                                                "Mikrofon-Aufnahme deaktiviert."
+                                            },
+                                            false,
+                                        );
+                                    }
+                                }
+                                draw_vertical_vu_meter(ui, mic_level, true);
+                            });
+
+                            let drop_btn = ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("▾").size(10.0).color(TEXT_MUTED),
+                                    )
+                                    .frame(false)
+                                    .min_size(Vec2::new(34.0, 10.0)),
+                                )
+                                .on_hover_text("Mikrofon auswählen");
+                            if drop_btn.clicked() {
+                                ui.memory_mut(|m| m.toggle_popup(mic_popup_id));
+                            }
+                            mic_drop_resp = Some(drop_btn);
+                        });
+
+                        if let Some(ref resp) = mic_drop_resp {
+                            let mut changed_mic = None;
+                            egui::popup_below_widget(
+                                ui,
+                                mic_popup_id,
+                                resp,
+                                egui::PopupCloseBehavior::CloseOnClick,
+                                |ui| {
+                                    ui.set_min_width(270.0);
+                                    ui.label(
+                                        RichText::new("Mikrofon-Eingabegerät:")
+                                            .size(11.5)
+                                            .strong(),
+                                    );
+                                    ui.separator();
+                                    if self.dshow.audio_devices.is_empty() {
+                                        ui.label("Keine Audiogeräte gefunden.");
+                                    } else {
+                                        for (i, dev) in self.dshow.audio_devices.iter().enumerate() {
+                                            if ui
+                                                .selectable_label(
+                                                    self.mic_enabled
+                                                        && self.selected_audio == Some(i),
+                                                    dev,
+                                                )
+                                                .clicked()
+                                            {
+                                                changed_mic = Some(i);
+                                            }
+                                        }
+                                        ui.separator();
+                                        if ui
+                                            .selectable_label(!self.mic_enabled, "🔇 Mikrofon stumm")
+                                            .clicked()
+                                        {
+                                            self.mic_enabled = false;
+                                        }
+                                    }
+                                },
+                            );
+                            if let Some(idx) = changed_mic {
+                                self.selected_audio = Some(idx);
+                                self.mic_enabled = true;
+                                let name = self.selected_mic_name();
+                                self.audio_monitor.switch_mic(name.as_deref());
+                                if let Some(n) = name {
+                                    self.set_status(format!("Mikrofon gewählt: {n}"), false);
+                                }
+                            }
+                        }
+
                         ui.label(RichText::new("|").size(22.0).color(BORDER_SUBTLE));
 
-                        // 4. Hotkeys / Tastenkürzel
+                        // Maus / Hotkeys
                         ui.add(
                             egui::Button::new(RichText::new("🖱").size(16.0).color(TEXT_MUTED))
                                 .frame(false)
-                                .min_size(Vec2::new(30.0, 40.0)),
+                                .min_size(Vec2::new(28.0, 40.0)),
                         )
-                        .on_hover_text("Hotkeys im Fenster: F12 = REC/Stop • F9 = Pause • F11 = Foto");
+                        .on_hover_text(
+                            "Tastenkürzel (bei aktivem Fenster): F12 = REC/Stop • F9 = Pause • F11 = Foto",
+                        );
 
                         ui.label(RichText::new("|").size(22.0).color(BORDER_SUBTLE));
 
-                        // 5. Text-Overlay Toggle (echter FFmpeg drawtext Filter!)
+                        // Text-Overlay (T)
                         let txt_col = if self.text_overlay_enabled {
                             ACCENT_BLUE
                         } else {
@@ -896,7 +1065,7 @@ impl ScreencraftApp {
                                     RichText::new("T").size(18.0).strong().color(txt_col),
                                 )
                                 .frame(false)
-                                .min_size(Vec2::new(30.0, 40.0)),
+                                .min_size(Vec2::new(28.0, 40.0)),
                             )
                             .on_hover_text("Text-Overlay / Wasserzeichen konfigurieren")
                             .clicked()
@@ -912,7 +1081,7 @@ impl ScreencraftApp {
                             RichText::new("📷").size(18.0).color(TEXT_PRIMARY),
                         )
                         .frame(false)
-                        .min_size(Vec2::new(34.0, 44.0));
+                        .min_size(Vec2::new(32.0, 44.0));
                         if ui
                             .add(shot_btn)
                             .on_hover_text("Screenshot aufnehmen (F11)")
@@ -921,9 +1090,9 @@ impl ScreencraftApp {
                             self.capture_screenshot();
                         }
 
-                        ui.add_space(4.0);
+                        ui.add_space(2.0);
 
-                        // Großer roter REC-Kreis wie bei Bandicam
+                        // Großer roter REC-Kreis
                         let (rec_rect, rec_resp) =
                             ui.allocate_exact_size(Vec2::new(56.0, 56.0), Sense::click());
                         let center = rec_rect.center();
@@ -959,7 +1128,7 @@ impl ScreencraftApp {
                             self.toggle_recording();
                         }
 
-                        ui.add_space(4.0);
+                        ui.add_space(2.0);
 
                         let pause_col = if is_paused {
                             PAUSE_AMBER
@@ -972,7 +1141,7 @@ impl ScreencraftApp {
                             RichText::new("⏸").size(19.0).color(pause_col),
                         )
                         .frame(false)
-                        .min_size(Vec2::new(32.0, 44.0));
+                        .min_size(Vec2::new(28.0, 44.0));
                         if ui
                             .add_enabled(is_recording && supports_pause, pause_btn)
                             .on_hover_text(if is_recording && !supports_pause {
@@ -988,12 +1157,12 @@ impl ScreencraftApp {
                         }
 
                         if is_recording {
-                            ui.add_space(6.0);
+                            ui.add_space(4.0);
                             let t_col = if is_paused { PAUSE_AMBER } else { REC_RED };
                             ui.label(
                                 RichText::new(format_duration(elapsed))
                                     .monospace()
-                                    .size(13.0)
+                                    .size(12.5)
                                     .strong()
                                     .color(t_col),
                             );
@@ -1071,7 +1240,10 @@ impl ScreencraftApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let chev = if self.toolbar_collapsed { "⌄" } else { "⌃" };
                         if ui
-                            .add(egui::Button::new(RichText::new(chev).color(TEXT_MUTED)).frame(false))
+                            .add(
+                                egui::Button::new(RichText::new(chev).color(TEXT_MUTED))
+                                    .frame(false),
+                            )
                             .on_hover_text("Werkzeugleiste ein-/ausblenden")
                             .clicked()
                         {
@@ -1097,14 +1269,20 @@ impl ScreencraftApp {
                             self.refresh_entries();
                         }
                         if ui
-                            .add(egui::Button::new(RichText::new("🖼").color(TEXT_MUTED)).frame(false))
+                            .add(
+                                egui::Button::new(RichText::new("🖼").color(TEXT_MUTED))
+                                    .frame(false),
+                            )
                             .on_hover_text("Bildeinstellungen")
                             .clicked()
                         {
                             self.page = SidebarPage::Bild;
                         }
                         if ui
-                            .add(egui::Button::new(RichText::new("🎬").color(TEXT_MUTED)).frame(false))
+                            .add(
+                                egui::Button::new(RichText::new("🎬").color(TEXT_MUTED))
+                                    .frame(false),
+                            )
                             .on_hover_text("Video- & Codec-Einstellungen")
                             .clicked()
                         {
@@ -1175,10 +1353,8 @@ impl ScreencraftApp {
                     };
                     ui.painter().rect_filled(rect, CornerRadius::ZERO, bg);
                     if active {
-                        let bar = egui::Rect::from_min_size(
-                            rect.min,
-                            Vec2::new(3.0, rect.height()),
-                        );
+                        let bar =
+                            egui::Rect::from_min_size(rect.min, Vec2::new(3.0, rect.height()));
                         ui.painter()
                             .rect_filled(bar, CornerRadius::ZERO, ACCENT_BLUE);
                     }
@@ -1243,10 +1419,7 @@ impl ScreencraftApp {
                 } else {
                     RichText::new(title).size(13.5).color(TEXT_MUTED)
                 };
-                if ui
-                    .add(egui::Button::new(text).frame(false))
-                    .clicked()
-                {
+                if ui.add(egui::Button::new(text).frame(false)).clicked() {
                     self.start_tab = tab;
                     self.selected_entry = None;
                     self.refresh_entries();
@@ -1297,6 +1470,7 @@ impl ScreencraftApp {
             .as_ref()
             .map(|s| s.elapsed())
             .unwrap_or(Duration::ZERO);
+        let mic_level = self.audio_monitor.mic_level();
 
         Frame::default()
             .fill(BG_CARD)
@@ -1342,15 +1516,57 @@ impl ScreencraftApp {
                         ui.label(RichText::new(monitor_text).color(TEXT_PRIMARY));
                         ui.end_row();
 
+                        ui.label(RichText::new("Webcam-PiP:").color(TEXT_MUTED));
+                        let cam_status = if let Some(pip) = self.active_webcam_pip() {
+                            format!(
+                                "Aktiv ({}, {}, {}%)",
+                                pip.device_name,
+                                pip.position.label(),
+                                pip.width_percent
+                            )
+                        } else {
+                            "Aus".into()
+                        };
+                        ui.label(RichText::new(cam_status).color(TEXT_PRIMARY));
+                        ui.end_row();
+
                         ui.label(RichText::new("Codec:").color(TEXT_MUTED));
                         ui.label(RichText::new(self.codec.label()).color(TEXT_PRIMARY));
                         ui.end_row();
 
-                        ui.label(RichText::new("Audio:").color(TEXT_MUTED));
+                        ui.label(RichText::new("Mikrofon:").color(TEXT_MUTED));
                         let audio_desc = self
                             .active_audio_device()
                             .unwrap_or_else(|| "Stumm (ohne Audio)".into());
-                        ui.label(RichText::new(audio_desc).color(TEXT_PRIMARY));
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(audio_desc).color(TEXT_PRIMARY));
+                            if self.mic_enabled {
+                                let bar_w = 90.0;
+                                let (rect, _) =
+                                    ui.allocate_exact_size(Vec2::new(bar_w, 10.0), Sense::hover());
+                                ui.painter().rect_filled(
+                                    rect,
+                                    CornerRadius::same(2),
+                                    Color32::from_rgb(24, 28, 34),
+                                );
+                                let fill_w = (bar_w * mic_level).max(0.0);
+                                if fill_w > 1.0 {
+                                    let fill_rect = egui::Rect::from_min_size(
+                                        rect.min,
+                                        Vec2::new(fill_w, rect.height()),
+                                    );
+                                    let col = if mic_level > 0.8 {
+                                        REC_RED
+                                    } else if mic_level > 0.45 {
+                                        PAUSE_AMBER
+                                    } else {
+                                        STATUS_OK
+                                    };
+                                    ui.painter()
+                                        .rect_filled(fill_rect, CornerRadius::same(2), col);
+                                }
+                            }
+                        });
                         ui.end_row();
 
                         ui.label(RichText::new("Parameter:").color(TEXT_MUTED));
@@ -1371,9 +1587,11 @@ impl ScreencraftApp {
                     let rec_fill = if is_recording { REC_RED_ACTIVE } else { REC_RED };
                     if ui
                         .add(
-                            egui::Button::new(RichText::new(rec_label).strong().color(Color32::WHITE))
-                                .fill(rec_fill)
-                                .min_size(Vec2::new(160.0, 34.0)),
+                            egui::Button::new(
+                                RichText::new(rec_label).strong().color(Color32::WHITE),
+                            )
+                            .fill(rec_fill)
+                            .min_size(Vec2::new(160.0, 34.0)),
                         )
                         .clicked()
                     {
@@ -1437,10 +1655,7 @@ impl ScreencraftApp {
                 {
                     self.toggle_audio_only_recording();
                 }
-                if let Some(dev) = self
-                    .selected_audio
-                    .and_then(|i| self.dshow.audio_devices.get(i))
-                {
+                if let Some(dev) = self.selected_mic_name() {
                     ui.label(RichText::new(dev).size(11.5).color(TEXT_MUTED));
                 }
             });
@@ -1698,112 +1913,196 @@ impl ScreencraftApp {
 
     fn render_video_page(&mut self, ui: &mut egui::Ui) {
         let locked = self.session.is_some();
-        ui.heading(RichText::new("Video, Audio & Kompression").color(TEXT_PRIMARY));
-        ui.add_space(10.0);
+        let mic_level = self.audio_monitor.mic_level();
+        ui.heading(RichText::new("Video, Webcam, Mikrofon & Kompression").color(TEXT_PRIMARY));
+        ui.add_space(8.0);
 
-        ui.add_enabled_ui(!locked, |ui| {
-            Frame::default()
-                .fill(BG_CARD)
-                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                .corner_radius(CornerRadius::same(4))
-                .inner_margin(Margin::same(14))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.label(RichText::new("Video-Codec").strong().color(TEXT_PRIMARY));
-                    ui.add_space(6.0);
-                    for codec in VideoCodec::ALL {
-                        ui.radio_value(&mut self.codec, codec, codec.label());
-                    }
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("H.265 (HEVC) und AV1 erzeugen deutlich kleinere MP4-Dateien als H.264 bei gleicher Schärfe.")
-                            .size(11.5)
-                            .color(TEXT_MUTED),
-                    );
-                });
+        ScrollArea::vertical().id_salt("video_settings_scroll").show(ui, |ui| {
+            ui.add_enabled_ui(!locked, |ui| {
+                Frame::default()
+                    .fill(BG_CARD)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(RichText::new("Video-Codec").strong().color(TEXT_PRIMARY));
+                        ui.add_space(4.0);
+                        for codec in VideoCodec::ALL {
+                            ui.radio_value(&mut self.codec, codec, codec.label());
+                        }
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("H.265 (HEVC) und AV1 erzeugen deutlich kleinere MP4-Dateien als H.264 bei gleicher Schärfe.")
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                        );
+                    });
 
-            ui.add_space(10.0);
+                ui.add_space(8.0);
 
-            Frame::default()
-                .fill(BG_CARD)
-                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                .corner_radius(CornerRadius::same(4))
-                .inner_margin(Margin::same(14))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.label(
-                        RichText::new("Bildrate (FPS) & Qualität (CRF)")
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.add_space(8.0);
+                Frame::default()
+                    .fill(BG_CARD)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(
+                            RichText::new("Bildrate (FPS) & Qualität (CRF)")
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.add_space(6.0);
 
-                    ui.horizontal(|ui| {
-                        ui.label("FPS:");
-                        for preset_fps in [15, 24, 30, 60] {
-                            ui.selectable_value(&mut self.fps, preset_fps, format!("{preset_fps}"));
+                        ui.horizontal(|ui| {
+                            ui.label("FPS:");
+                            for preset_fps in [15, 24, 30, 60] {
+                                ui.selectable_value(
+                                    &mut self.fps,
+                                    preset_fps,
+                                    format!("{preset_fps}"),
+                                );
+                            }
+                        });
+                        ui.add(egui::Slider::new(&mut self.fps, 10..=60).text("Bilder/Sekunde"));
+
+                        ui.add_space(6.0);
+                        ui.add(egui::Slider::new(&mut self.crf, 18..=36).text("CRF (Kompression)"));
+                        ui.label(
+                            RichText::new("Niedriger = höhere Qualität • Höher = kleinere Datei (24–28 empfohlen)")
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                        );
+                    });
+
+                ui.add_space(8.0);
+
+                Frame::default()
+                    .fill(BG_CARD)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(
+                            RichText::new("Webcam-Overlay (Bild-im-Bild)")
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.add_space(4.0);
+                        ui.checkbox(
+                            &mut self.webcam_pip_enabled,
+                            "Webcam gleichzeitig auf den Bildschirm einblenden",
+                        );
+                        if self.dshow.video_devices.is_empty() {
+                            ui.label(RichText::new("Keine Webcam erkannt.").color(STATUS_ERR));
+                        } else {
+                            let cur_cam = self.active_video_device().unwrap_or_default();
+                            egui::ComboBox::from_id_salt("video_cam_dev")
+                                .selected_text(cur_cam)
+                                .width(280.0)
+                                .show_ui(ui, |ui| {
+                                    for (i, d) in self.dshow.video_devices.iter().enumerate() {
+                                        ui.selectable_value(&mut self.selected_video, Some(i), d);
+                                    }
+                                });
+                            ui.horizontal(|ui| {
+                                ui.label("Position:");
+                                for corner in WebcamCorner::ALL {
+                                    ui.selectable_value(
+                                        &mut self.webcam_corner,
+                                        corner,
+                                        corner.label(),
+                                    );
+                                }
+                            });
+                            ui.add(
+                                egui::Slider::new(&mut self.webcam_size_pct, 12..=36)
+                                    .text("Webcam-Breite (%)"),
+                            );
                         }
                     });
-                    ui.add(egui::Slider::new(&mut self.fps, 10..=60).text("Bilder/Sekunde"));
 
-                    ui.add_space(8.0);
-                    ui.add(egui::Slider::new(&mut self.crf, 18..=36).text("CRF (Kompression)"));
-                    ui.label(
-                        RichText::new("Niedriger = höhere Qualität / größere Datei • Höher = stärkere Kompression (24–28 empfohlen)")
-                            .size(11.5)
-                            .color(TEXT_MUTED),
-                    );
-                });
+                ui.add_space(8.0);
 
-            ui.add_space(10.0);
-
-            Frame::default()
-                .fill(BG_CARD)
-                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                .corner_radius(CornerRadius::same(4))
-                .inner_margin(Margin::same(14))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.label(
-                        RichText::new("Mikrofon & Text-Overlay")
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.add_space(6.0);
-                    ui.checkbox(&mut self.mic_enabled, "Mikrofon mit aufnehmen (AAC 128 kbps)");
-                    if self.mic_enabled {
+                Frame::default()
+                    .fill(BG_CARD)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(
+                            RichText::new("Mikrofon & Text-Overlay")
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.add_space(4.0);
+                        ui.checkbox(&mut self.mic_enabled, "Mikrofon mit aufnehmen (AAC 128 kbps)");
                         if self.dshow.audio_devices.is_empty() {
                             ui.label(RichText::new("Kein Mikrofon erkannt.").color(STATUS_ERR));
                         } else {
-                            let cur = self
-                                .selected_audio
-                                .and_then(|i| self.dshow.audio_devices.get(i))
-                                .cloned()
-                                .unwrap_or_default();
+                            let cur = self.selected_mic_name().unwrap_or_default();
+                            let prev_sel = self.selected_audio;
                             egui::ComboBox::from_id_salt("video_audio_dev")
                                 .selected_text(cur)
+                                .width(320.0)
                                 .show_ui(ui, |ui| {
                                     for (i, d) in self.dshow.audio_devices.iter().enumerate() {
                                         ui.selectable_value(&mut self.selected_audio, Some(i), d);
                                     }
                                 });
+                            if self.selected_audio != prev_sel {
+                                let name = self.selected_mic_name();
+                                self.audio_monitor.switch_mic(name.as_deref());
+                            }
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Live-Sprachpegel:").size(11.5).color(TEXT_MUTED));
+                                let (rect, _) =
+                                    ui.allocate_exact_size(Vec2::new(160.0, 10.0), Sense::hover());
+                                ui.painter().rect_filled(
+                                    rect,
+                                    CornerRadius::same(2),
+                                    Color32::from_rgb(24, 28, 34),
+                                );
+                                let fill_w = (160.0 * mic_level).max(0.0);
+                                if fill_w > 1.0 {
+                                    let col = if mic_level > 0.8 {
+                                        REC_RED
+                                    } else if mic_level > 0.45 {
+                                        PAUSE_AMBER
+                                    } else {
+                                        STATUS_OK
+                                    };
+                                    ui.painter().rect_filled(
+                                        egui::Rect::from_min_size(
+                                            rect.min,
+                                            Vec2::new(fill_w, rect.height()),
+                                        ),
+                                        CornerRadius::same(2),
+                                        col,
+                                    );
+                                }
+                            });
                         }
-                    }
-                    ui.add_space(6.0);
-                    ui.checkbox(&mut self.text_overlay_enabled, "Text-Wasserzeichen einblenden");
-                    if self.text_overlay_enabled {
-                        ui.text_edit_singleline(&mut self.overlay_text);
-                    }
-                });
-        });
+                        ui.add_space(6.0);
+                        ui.checkbox(&mut self.text_overlay_enabled, "Text-Wasserzeichen einblenden");
+                        if self.text_overlay_enabled {
+                            ui.text_edit_singleline(&mut self.overlay_text);
+                        }
+                    });
+            });
 
-        if locked {
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new("Hinweis: Während einer laufenden Aufnahme sind Videoeinstellungen gesperrt.")
-                    .color(PAUSE_AMBER),
-            );
-        }
+            if locked {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Hinweis: Während einer laufenden Aufnahme sind Videoeinstellungen gesperrt.")
+                        .color(PAUSE_AMBER),
+                );
+            }
+        });
     }
 
     fn render_image_page(&mut self, ui: &mut egui::Ui) {
@@ -1847,10 +2146,13 @@ impl ScreencraftApp {
                         .color(ACCENT_BLUE),
                 );
                 ui.add_space(4.0);
-                ui.label("Schlanker Open-Source Screen-Recorder in Rust mit HEVC/H.265, NVENC & AV1 Kompression.");
+                ui.label("Schlanker Open-Source Screen-Recorder in Rust mit HEVC/H.265, NVENC, AV1, Webcam-PiP und Live-Audiopegel.");
                 ui.add_space(8.0);
                 ui.label(RichText::new("Lizenz: MIT").color(TEXT_MUTED));
-                ui.label(RichText::new("Capture: xcap & FFmpeg DirectShow • UI: eframe/egui (wgpu)").color(TEXT_MUTED));
+                ui.label(
+                    RichText::new("Capture: xcap, CPAL & FFmpeg • UI: eframe/egui (wgpu)")
+                        .color(TEXT_MUTED),
+                );
             });
     }
 
@@ -1989,10 +2291,16 @@ impl ScreencraftApp {
                     ui.add_space(6.0);
                     egui::Grid::new("region_grid").num_columns(2).show(ui, |ui| {
                         ui.label("X-Offset:");
-                        ui.add(egui::DragValue::new(&mut self.region.x).range(0..=max_w.saturating_sub(2)));
+                        ui.add(
+                            egui::DragValue::new(&mut self.region.x)
+                                .range(0..=max_w.saturating_sub(2)),
+                        );
                         ui.end_row();
                         ui.label("Y-Offset:");
-                        ui.add(egui::DragValue::new(&mut self.region.y).range(0..=max_h.saturating_sub(2)));
+                        ui.add(
+                            egui::DragValue::new(&mut self.region.y)
+                                .range(0..=max_h.saturating_sub(2)),
+                        );
                         ui.end_row();
                         ui.label("Breite:");
                         ui.add(egui::DragValue::new(&mut self.region.width).range(64..=max_w));
@@ -2012,7 +2320,57 @@ impl ScreencraftApp {
             }
         }
 
-        // 3. Text-Overlay Modal
+        // 3. Webcam-Overlay (PiP) Modal
+        if self.show_webcam_modal {
+            let mut open = self.show_webcam_modal;
+            egui::Window::new("Webcam-Overlay (Bild-im-Bild)")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(360.0)
+                .show(ctx, |ui| {
+                    ui.checkbox(
+                        &mut self.webcam_pip_enabled,
+                        "Webcam gleichzeitig auf Bildschirmaufnahme einblenden",
+                    );
+                    ui.add_space(6.0);
+                    if self.dshow.video_devices.is_empty() {
+                        ui.label(RichText::new("Keine Webcam erkannt.").color(STATUS_ERR));
+                    } else {
+                        let cur = self.active_video_device().unwrap_or_default();
+                        ui.label("Kamera:");
+                        egui::ComboBox::from_id_salt("modal_cam_dev")
+                            .selected_text(cur)
+                            .width(300.0)
+                            .show_ui(ui, |ui| {
+                                for (i, d) in self.dshow.video_devices.iter().enumerate() {
+                                    ui.selectable_value(&mut self.selected_video, Some(i), d);
+                                }
+                            });
+                        ui.add_space(6.0);
+                        ui.label("Position im Video:");
+                        ui.horizontal(|ui| {
+                            for c in WebcamCorner::ALL {
+                                ui.selectable_value(&mut self.webcam_corner, c, c.label());
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::Slider::new(&mut self.webcam_size_pct, 12..=36)
+                                .text("Größe (% der Breite)"),
+                        );
+                    }
+                    ui.add_space(8.0);
+                    if ui.button("Fertig").clicked() {
+                        self.show_webcam_modal = false;
+                    }
+                });
+            if !open {
+                self.show_webcam_modal = false;
+            }
+        }
+
+        // 4. Text-Overlay Modal
         if self.show_overlay_popup {
             let mut open = self.show_overlay_popup;
             egui::Window::new("Text-Overlay (Wasserzeichen)")
@@ -2034,7 +2392,7 @@ impl ScreencraftApp {
             }
         }
 
-        // 4. Auto-Stopp Timer Modal
+        // 5. Auto-Stopp Timer Modal
         if self.show_timer_modal {
             let mut open = self.show_timer_modal;
             egui::Window::new("Aufnahme-Timer (Auto-Stopp)")
@@ -2070,13 +2428,14 @@ impl eframe::App for ScreencraftApp {
         self.handle_shortcuts(ctx);
 
         if let Some(session) = self.session.as_ref() {
-            if self.auto_stop_enabled
-                && session.elapsed().as_secs() >= self.auto_stop_seconds
-            {
+            if self.auto_stop_enabled && session.elapsed().as_secs() >= self.auto_stop_seconds {
                 self.toggle_recording();
             } else {
-                ctx.request_repaint_after(Duration::from_millis(100));
+                ctx.request_repaint_after(Duration::from_millis(80));
             }
+        } else if !self.toolbar_collapsed {
+            // Live-Audiopegel (Mikrofon & Lautsprecher) auch im Leerlauf flüssig aktualisieren
+            ctx.request_repaint_after(Duration::from_millis(75));
         }
 
         self.render_header_bar(ctx);
@@ -2100,6 +2459,37 @@ impl eframe::App for ScreencraftApp {
             });
 
         self.render_modals(ctx);
+    }
+}
+
+/// Zeichnet den vertikalen Bandicam-Pegelbalken neben Lautsprecher & Mikrofon.
+fn draw_vertical_vu_meter(ui: &mut egui::Ui, level: f32, warm_orange: bool) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(6.0, 28.0), Sense::hover());
+    let segments = 7;
+    let gap = 1.5_f32;
+    let seg_h = (rect.height() - gap * (segments as f32 - 1.0)) / segments as f32;
+    let lit = ((level * segments as f32).ceil() as usize).min(segments);
+
+    for i in 0..segments {
+        // Von unten nach oben zeichnen
+        let from_bottom = i;
+        let y_top = rect.bottom() - (from_bottom as f32 + 1.0) * seg_h - from_bottom as f32 * gap;
+        let seg_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.left(), y_top),
+            Vec2::new(rect.width(), seg_h),
+        );
+        let color = if i < lit {
+            if i >= segments - 1 {
+                REC_RED
+            } else if warm_orange {
+                PAUSE_AMBER
+            } else {
+                ACCENT_BLUE
+            }
+        } else {
+            Color32::from_rgb(35, 41, 49)
+        };
+        ui.painter().rect_filled(seg_rect, CornerRadius::ZERO, color);
     }
 }
 
@@ -2149,11 +2539,17 @@ fn display_name(path: &Path) -> &str {
 }
 
 fn main() -> eframe::Result {
+    let icon_bytes = include_bytes!("../assets/icon_64.rgba").to_vec();
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([700.0, 590.0])
             .with_min_inner_size([640.0, 480.0])
+            .with_icon(Arc::new(egui::IconData {
+                rgba: icon_bytes,
+                width: 64,
+                height: 64,
+            }))
             .with_title("Screencraft"),
         ..Default::default()
     };

@@ -12,7 +12,9 @@ pub struct MonitorInfo {
     pub index: usize,
     pub width: u32,
     pub height: u32,
+    #[allow(dead_code)]
     pub x: i32,
+    #[allow(dead_code)]
     pub y: i32,
     pub banner_text: String,
 }
@@ -101,6 +103,48 @@ pub struct DshowDevices {
     pub audio_devices: Vec<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WebcamCorner {
+    BottomRight,
+    BottomLeft,
+    TopRight,
+    TopLeft,
+}
+
+impl WebcamCorner {
+    pub const ALL: [Self; 4] = [
+        Self::BottomRight,
+        Self::BottomLeft,
+        Self::TopRight,
+        Self::TopLeft,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::BottomRight => "Unten rechts",
+            Self::BottomLeft => "Unten links",
+            Self::TopRight => "Oben rechts",
+            Self::TopLeft => "Oben links",
+        }
+    }
+
+    fn overlay_expr(&self) -> &'static str {
+        match self {
+            Self::BottomRight => "W-w-20:H-h-20",
+            Self::BottomLeft => "20:H-h-20",
+            Self::TopRight => "W-w-20:20",
+            Self::TopLeft => "20:20",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct WebcamOverlayConfig {
+    pub device_name: String,
+    pub position: WebcamCorner,
+    pub width_percent: u32,
+}
+
 #[derive(Clone)]
 pub struct RecordConfig {
     pub monitor_index: usize,
@@ -111,6 +155,7 @@ pub struct RecordConfig {
     pub capture_mode: CaptureMode,
     pub audio_device: Option<String>,
     pub video_device: Option<String>,
+    pub webcam_pip: Option<WebcamOverlayConfig>,
     pub overlay_text: Option<String>,
 }
 
@@ -285,6 +330,7 @@ fn hide_console_window(cmd: &mut Command) {
     }
 }
 
+#[allow(dead_code)]
 pub fn take_screenshot(
     monitor_index: usize,
     output_dir: &Path,
@@ -555,7 +601,6 @@ pub fn start_recording(config: RecordConfig) -> Result<RecordingSession, String>
         let height = first_frame.height();
         let size_arg = format!("{}x{}", width, height);
         let fps_arg = config.fps.to_string();
-        let vf = build_video_filter(width, height, region, config.overlay_text.as_deref());
 
         let mut cmd = Command::new("ffmpeg");
         hide_console_window(&mut cmd);
@@ -574,11 +619,60 @@ pub fn start_recording(config: RecordConfig) -> Result<RecordingSession, String>
             "pipe:0",
         ]);
 
-        if let Some(ref audio_dev) = config.audio_device {
+        let mut next_input_idx = 1usize;
+        let webcam_idx = if let Some(ref cam) = config.webcam_pip {
+            cmd.args([
+                "-f",
+                "dshow",
+                "-rtbufsize",
+                "64M",
+                "-i",
+                &format!("video={}", cam.device_name),
+            ]);
+            let idx = next_input_idx;
+            next_input_idx += 1;
+            Some(idx)
+        } else {
+            None
+        };
+
+        let audio_idx = if let Some(ref audio_dev) = config.audio_device {
             cmd.args(["-f", "dshow", "-i", &format!("audio={audio_dev}")]);
+            let idx = next_input_idx;
+            Some(idx)
+        } else {
+            None
+        };
+
+        if let (Some(ref cam), Some(cam_in)) = (&config.webcam_pip, webcam_idx) {
+            let base_w = region.map(|r| r.width).unwrap_or(width);
+            let cam_w = ((base_w * cam.width_percent.clamp(10, 45) / 100) / 2 * 2).max(160);
+            let bg_filter = build_video_filter(width, height, region, None);
+            let ox_oy = cam.position.overlay_expr();
+
+            let complex = if let Some(text) = config.overlay_text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let escaped = text
+                    .replace('\\', "\\\\")
+                    .replace(':', "\\:")
+                    .replace('\'', "\\'");
+                format!(
+                    "[0:v]{bg_filter}[bg];[{cam_in}:v]scale={cam_w}:-2[cam];[bg][cam]overlay={ox_oy}:shortest=1[ov];[ov]drawtext=text='{escaped}':fontcolor=white:fontsize=24:box=1:boxcolor=black@0.5:boxborderw=6:x=20:y=h-th-20[outv]"
+                )
+            } else {
+                format!(
+                    "[0:v]{bg_filter}[bg];[{cam_in}:v]scale={cam_w}:-2[cam];[bg][cam]overlay={ox_oy}:shortest=1[outv]"
+                )
+            };
+
+            cmd.args(["-filter_complex", &complex, "-map", "[outv]"]);
+            if let Some(a_in) = audio_idx {
+                cmd.args(["-map", &format!("{a_in}:a")]);
+            }
+        } else {
+            let vf = build_video_filter(width, height, region, config.overlay_text.as_deref());
+            cmd.args(["-vf", &vf]);
         }
 
-        cmd.args(["-vf", &vf]);
         push_codec_args(&mut cmd, config.codec, config.crf);
         if config.audio_device.is_some() {
             cmd.args(["-c:a", "aac", "-b:a", "128k", "-shortest"]);
@@ -834,6 +928,7 @@ mod tests {
             capture_mode: CaptureMode::ScreenFullscreen,
             audio_device: None,
             video_device: None,
+            webcam_pip: None,
             overlay_text: None,
         })
         .expect("recording start failed");

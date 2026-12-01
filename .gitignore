@@ -4,6 +4,7 @@ Cargo.lock
 *.mkv
 *.webp
 *.png
+!assets/icon.png
 *.jpg
 .DS_Store
 Thumbs.db
