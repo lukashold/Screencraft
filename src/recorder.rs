@@ -921,6 +921,7 @@ pub fn start_recording(config: RecordConfig) -> Result<RecordingSession, String>
         });
     }
 
+    let supports_pause = config.webcam_pip.is_none();
     let region = match config.capture_mode {
         CaptureMode::ScreenRegion(r) => Some(r),
         _ => None,
@@ -1121,7 +1122,7 @@ pub fn start_recording(config: RecordConfig) -> Result<RecordingSession, String>
     Ok(RecordingSession {
         stop_flag,
         pause_flag,
-        supports_pause: config.webcam_pip.is_none(),
+        supports_pause,
         start_instant: Instant::now(),
         paused_total: Duration::ZERO,
         pause_started: None,
