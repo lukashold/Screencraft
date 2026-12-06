@@ -316,10 +316,10 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            artifacts/screencraft-windows-x64/Screencraft-Setup-*-x64.exe
-            artifacts/screencraft-windows-x64/Screencraft-*-x64.msix
-            artifacts/screencraft-windows-arm64/Screencraft-Setup-*-arm64.exe
-            artifacts/screencraft-windows-arm64/Screencraft-*-arm64.msix
-            artifacts/screencraft-macos-arm64/*.dmg
-            artifacts/screencraft-macos-x64/*.dmg
-            artifacts/screencraft-linux-deb/*.deb
+            artifacts/screencraft-windows-x64/**/Screencraft-Setup-*-x64.exe
+            artifacts/screencraft-windows-x64/**/Screencraft-*-x64.msix
+            artifacts/screencraft-windows-arm64/**/Screencraft-Setup-*-arm64.exe
+            artifacts/screencraft-windows-arm64/**/Screencraft-*-arm64.msix
+            artifacts/screencraft-macos-arm64/**/*.dmg
+            artifacts/screencraft-macos-x64/**/*.dmg
+            artifacts/screencraft-linux-deb/**/*.deb
