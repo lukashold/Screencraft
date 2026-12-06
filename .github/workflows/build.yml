@@ -58,13 +58,26 @@ jobs:
           Remove-Item "vendor\ffmpeg.zip", "vendor\extract" -Recurse -Force
           Get-Item "vendor\ffmpeg.exe" | Select-Object Name, Length
 
+      - name: Detect Optional Signing Configuration
+        id: sign-cfg
+        shell: pwsh
+        env:
+          HAS_SIGNPATH_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
+          HAS_SIGNPATH_ORG: ${{ secrets.SIGNPATH_ORG_ID != '' }}
+        run: |
+          $sp = ($env:HAS_SIGNPATH_TOKEN -eq 'true') -and ($env:HAS_SIGNPATH_ORG -eq 'true')
+          "signpath=$($sp.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
       - name: Optional Code Signing with PFX Certificate (screencraft.exe)
-        if: ${{ secrets.WINDOWS_CERT_BASE64 != '' && secrets.WINDOWS_CERT_PASSWORD != '' }}
         shell: pwsh
         env:
           CERT_B64: ${{ secrets.WINDOWS_CERT_BASE64 }}
           CERT_PW: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         run: |
+          if (-not $env:CERT_B64 -or -not $env:CERT_PW) {
+            Write-Host "No PFX certificate secrets configured - skipping PFX signing."
+            exit 0
+          }
           $certPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
           [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($env:CERT_B64))
           $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" |
@@ -106,14 +119,14 @@ jobs:
 
       - name: Upload Unsigned Installer for SignPath (${{ matrix.arch }})
         id: upload-unsigned
-        if: ${{ secrets.SIGNPATH_API_TOKEN != '' && secrets.SIGNPATH_ORG_ID != '' }}
+        if: steps.sign-cfg.outputs.signpath == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: screencraft-unsigned-${{ matrix.arch }}
           path: dist/Screencraft-Setup-0.2.0-${{ matrix.arch }}.exe
 
       - name: Optional SignPath Foundation Signing (Open Source, kostenlos)
-        if: ${{ secrets.SIGNPATH_API_TOKEN != '' && secrets.SIGNPATH_ORG_ID != '' }}
+        if: steps.sign-cfg.outputs.signpath == 'true'
         uses: signpath/github-action-submit-signing-request@v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
