@@ -6,7 +6,7 @@ mod i18n;
 mod icons;
 mod recorder;
 
-use audio_meter::{list_output_devices, AudioMonitor};
+use audio_meter::{default_input_device_name, list_output_devices, AudioCaptureConfig, AudioMonitor};
 use border_overlay::BorderOverlay;
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, RichText,
@@ -20,9 +20,10 @@ use icons::{
 };
 use recorder::{
     capture_target_rgba, combined_monitors_bounds, detect_dshow_devices, detect_monitors,
-    ffmpeg_available, lossless_trim_video, start_audio_recording, start_recording,
-    take_screenshot_area, CaptureMode, DshowDevices, MonitorInfo, MonitorTarget, RecordConfig,
-    RecordingSession, RegionRect, ShotFormat, VideoCodec, WebcamCorner, WebcamOverlayConfig,
+    ffmpeg_available, ffmpeg_location_label, lossless_trim_video, start_audio_recording,
+    start_recording, take_screenshot_area, CaptureMode, DshowDevices, MonitorInfo, MonitorTarget,
+    RecordConfig, RecordingSession, RegionRect, ShotFormat, VideoCodec, WebcamCorner,
+    WebcamOverlayConfig,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -145,7 +146,6 @@ struct ScreencraftApp {
     mic_volume_pct: u32,
     selected_video: Option<usize>,
     mic_enabled: bool,
-    system_audio_enabled: bool,
     webcam_pip_enabled: bool,
     webcam_corner: WebcamCorner,
     webcam_size_pct: u32,
@@ -178,6 +178,7 @@ struct ScreencraftApp {
     codec: VideoCodec,
     shot_format: ShotFormat,
     ffmpeg_ok: bool,
+    ffmpeg_info: Option<String>,
 
     auto_stop_enabled: bool,
     auto_stop_seconds: u64,
@@ -202,6 +203,7 @@ impl ScreencraftApp {
         let dshow = detect_dshow_devices();
         let output_devices = list_output_devices();
         let ffmpeg_ok = ffmpeg_available();
+        let ffmpeg_info = ffmpeg_location_label();
 
         let default_region = monitors
             .first()
@@ -221,7 +223,14 @@ impl ScreencraftApp {
         let selected_audio = if dshow.audio_devices.is_empty() {
             None
         } else {
-            Some(0)
+            default_input_device_name()
+                .and_then(|def| {
+                    dshow
+                        .audio_devices
+                        .iter()
+                        .position(|n| n.eq_ignore_ascii_case(&def))
+                })
+                .or(Some(0))
         };
         let selected_video = if dshow.video_devices.is_empty() {
             None
@@ -240,7 +249,7 @@ impl ScreencraftApp {
             }
         } else {
             StatusMessage {
-                text: "FFmpeg nicht gefunden! Installation: winget install Gyan.FFmpeg".into(),
+                text: "FFmpeg nicht gefunden! Verwende den aktuellen Screencraft-Installer oder: winget install Gyan.FFmpeg".into(),
                 is_error: true,
             }
         };
@@ -264,7 +273,6 @@ impl ScreencraftApp {
             mic_volume_pct: 100,
             selected_video,
             mic_enabled: selected_audio.is_some(),
-            system_audio_enabled: false,
             webcam_pip_enabled: false,
             webcam_corner: WebcamCorner::BottomRight,
             webcam_size_pct: 22,
@@ -294,6 +302,7 @@ impl ScreencraftApp {
             codec: VideoCodec::HevcCpu,
             shot_format: ShotFormat::WebP,
             ffmpeg_ok,
+            ffmpeg_info,
             auto_stop_enabled: false,
             auto_stop_seconds: 300,
             session: None,
@@ -330,15 +339,33 @@ impl ScreencraftApp {
         if self.selected_speaker.is_some_and(|i| i >= self.output_devices.len()) {
             self.selected_speaker = None;
         }
-        if self.selected_audio.is_some_and(|i| i >= self.dshow.audio_devices.len()) {
-            self.selected_audio = self.dshow.audio_devices.first().map(|_| 0);
+        if self.selected_audio.is_none() || self.selected_audio.is_some_and(|i| i >= self.dshow.audio_devices.len()) {
+            self.selected_audio = if self.dshow.audio_devices.is_empty() {
+                None
+            } else {
+                default_input_device_name()
+                    .and_then(|def| {
+                        self.dshow
+                            .audio_devices
+                            .iter()
+                            .position(|n| n.eq_ignore_ascii_case(&def))
+                    })
+                    .or(Some(0))
+            };
         }
-        if self.selected_video.is_some_and(|i| i >= self.dshow.video_devices.len()) {
+        if self.selected_video.is_none() || self.selected_video.is_some_and(|i| i >= self.dshow.video_devices.len()) {
             self.selected_video = self.dshow.video_devices.first().map(|_| 0);
         }
         let mic_name = self.selected_mic_name();
         self.audio_monitor.switch_mic(mic_name.as_deref());
+        let sp_name = self
+            .selected_speaker
+            .and_then(|i| self.output_devices.get(i))
+            .cloned();
+        self.audio_monitor
+            .switch_speaker(sp_name.as_deref(), self.speaker_enabled);
         self.ffmpeg_ok = ffmpeg_available();
+        self.ffmpeg_info = ffmpeg_location_label();
     }
 
     fn target_bounds(&self) -> (i32, i32, u32, u32) {
@@ -383,25 +410,45 @@ impl ScreencraftApp {
             .cloned()
     }
 
-    fn active_audio_device(&self) -> Option<String> {
-        if self.mic_enabled {
-            return self.selected_mic_name();
+    fn selected_speaker_name(&self) -> Option<String> {
+        self.selected_speaker
+            .and_then(|i| self.output_devices.get(i))
+            .cloned()
+    }
+
+    fn build_audio_capture_config(&self) -> AudioCaptureConfig {
+        let mic = if self.mic_enabled {
+            Some(self.selected_mic_name())
+        } else {
+            None
+        };
+        #[cfg(target_os = "windows")]
+        let speaker = if self.speaker_enabled {
+            Some(self.selected_speaker_name())
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "windows"))]
+        let speaker = None;
+
+        AudioCaptureConfig {
+            mic,
+            mic_volume_pct: self.mic_volume_pct,
+            speaker,
+            speaker_volume_pct: self.speaker_volume_pct,
+            mic_level_meter: Some(self.audio_monitor.mic_level_arc()),
+            speaker_level_meter: Some(self.audio_monitor.speaker_level_arc()),
         }
-        if self.system_audio_enabled {
-            return self
-                .dshow
-                .audio_devices
-                .iter()
-                .find(|name| {
-                    let lower = name.to_ascii_lowercase();
-                    lower.contains("stereo")
-                        || lower.contains("mix")
-                        || lower.contains("loopback")
-                        || lower.contains("wave")
-                })
-                .cloned();
-        }
-        None
+    }
+
+    fn resume_audio_monitor(&mut self) {
+        let mic_name = self.selected_mic_name();
+        let sp_name = self.selected_speaker_name();
+        self.audio_monitor.resume_after_recording(
+            mic_name.as_deref(),
+            sp_name.as_deref(),
+            self.speaker_enabled,
+        );
     }
 
     fn active_video_device(&self) -> Option<String> {
@@ -489,12 +536,16 @@ impl ScreencraftApp {
 
     fn toggle_recording(&mut self) {
         if let Some(session) = self.session.take() {
-            match session.stop() {
+            let result = session.stop();
+            self.resume_audio_monitor();
+            match result {
                 Ok(path) => {
                     let is_audio = path
                         .extension()
                         .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("m4a"));
+                        .is_some_and(|e| {
+                            e.eq_ignore_ascii_case("m4a") || e.eq_ignore_ascii_case("wav")
+                        });
                     self.start_tab = if is_audio {
                         StartTab::Audios
                     } else {
@@ -523,6 +574,13 @@ impl ScreencraftApp {
 
         let webcam_pip = self.active_webcam_pip();
         let has_cam_pip = webcam_pip.is_some();
+        let audio_cfg = self.build_audio_capture_config();
+        let wants_mic = audio_cfg.mic.is_some();
+        let wants_speaker = audio_cfg.speaker.is_some();
+
+        if audio_cfg.is_enabled() {
+            self.audio_monitor.suspend_for_recording();
+        }
 
         let config = RecordConfig {
             monitor_target: self.monitor_target,
@@ -531,8 +589,7 @@ impl ScreencraftApp {
             crf: self.crf,
             codec: self.codec,
             capture_mode: effective_mode,
-            audio_device: self.active_audio_device(),
-            audio_volume_pct: self.mic_volume_pct,
+            audio: audio_cfg,
             video_device: self.active_video_device(),
             webcam_pip,
             overlay_text: if self.text_overlay_enabled {
@@ -545,8 +602,11 @@ impl ScreencraftApp {
         match start_recording(config) {
             Ok(session) => {
                 let mut extras = Vec::new();
-                if self.active_audio_device().is_some() {
+                if wants_mic {
                     extras.push("Mikrofon");
+                }
+                if wants_speaker {
+                    extras.push("Systemton");
                 }
                 if has_cam_pip {
                     extras.push("Webcam-PiP");
@@ -568,6 +628,7 @@ impl ScreencraftApp {
                 self.session = Some(session);
             }
             Err(err) => {
+                self.resume_audio_monitor();
                 self.set_status(err, true);
             }
         }
@@ -578,20 +639,24 @@ impl ScreencraftApp {
             self.toggle_recording();
             return;
         }
-        let Some(dev) = self.selected_mic_name() else {
-            self.set_status(
-                "Kein Mikrofon-/Audiogerät für reine Audioaufnahme gefunden.",
-                true,
-            );
-            return;
-        };
+        let mut audio_cfg = self.build_audio_capture_config();
+        if !audio_cfg.is_enabled() {
+            audio_cfg.mic = Some(self.selected_mic_name());
+        }
+        let label = self
+            .selected_mic_name()
+            .unwrap_or_else(|| "Standard-Mikrofon".to_string());
 
-        match start_audio_recording(&self.output_dir, &dev) {
+        self.audio_monitor.suspend_for_recording();
+        match start_audio_recording(&self.output_dir, audio_cfg) {
             Ok(session) => {
                 self.session = Some(session);
-                self.set_status(format!("Audio-Aufnahme läuft ({dev})..."), false);
+                self.set_status(format!("Audio-Aufnahme läuft ({label})..."), false);
             }
-            Err(err) => self.set_status(err, true),
+            Err(err) => {
+                self.resume_audio_monitor();
+                self.set_status(err, true);
+            }
         }
     }
 
@@ -1464,7 +1529,6 @@ impl ScreencraftApp {
                                 match act {
                                     None => {
                                         self.speaker_enabled = false;
-                                        self.system_audio_enabled = false;
                                         self.audio_monitor.switch_speaker(None, false);
                                         self.set_status("Lautsprecher ausgeschaltet.", false);
                                     }
@@ -2292,10 +2356,19 @@ impl ScreencraftApp {
                         ui.label(RichText::new(self.codec.label()).color(TEXT_PRIMARY));
                         ui.end_row();
 
-                        ui.label(RichText::new("Mikrofon:").color(TEXT_MUTED));
-                        let audio_desc = self
-                            .active_audio_device()
-                            .unwrap_or_else(|| "Stumm (ohne Audio)".into());
+                        ui.label(RichText::new("Audio:").color(TEXT_MUTED));
+                        let audio_desc = match (self.mic_enabled, self.speaker_enabled) {
+                            (true, true) => format!(
+                                "{} + Systemton",
+                                self.selected_mic_name()
+                                    .unwrap_or_else(|| "Standard-Mikrofon".into())
+                            ),
+                            (true, false) => self
+                                .selected_mic_name()
+                                .unwrap_or_else(|| "Standard-Mikrofon".into()),
+                            (false, true) => "Nur Systemton (Lautsprecher)".into(),
+                            (false, false) => "Stumm (ohne Audio)".into(),
+                        };
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(audio_desc).color(TEXT_PRIMARY));
                             if self.mic_enabled {
@@ -2677,21 +2750,49 @@ impl ScreencraftApp {
             .inner_margin(Margin::same(14))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.label(RichText::new("FFmpeg-Status").strong().color(TEXT_PRIMARY));
+                ui.label(RichText::new("FFmpeg- & Audio-Status").strong().color(TEXT_PRIMARY));
                 ui.add_space(4.0);
                 if self.ffmpeg_ok {
-                    ui.label(RichText::new("✓ FFmpeg ist im PATH verfügbar.").color(STATUS_OK));
+                    let loc = self
+                        .ffmpeg_info
+                        .as_deref()
+                        .unwrap_or("verfügbar");
+                    ui.label(RichText::new(format!("✓ FFmpeg bereit: {loc}")).color(STATUS_OK));
                 } else {
                     ui.label(
-                        RichText::new("✗ FFmpeg nicht gefunden. Installiere es z. B. über:")
+                        RichText::new("✗ FFmpeg nicht gefunden. Nutze den aktuellen Screencraft-Installer oder:")
                             .color(STATUS_ERR),
                     );
                     ui.monospace("winget install Gyan.FFmpeg");
                 }
-                ui.add_space(8.0);
-                if ui.button("Geräte & FFmpeg neu prüfen").clicked() {
-                    self.refresh_devices();
+                ui.add_space(4.0);
+                if self.audio_monitor.mic_ok() {
+                    let mic_label = self
+                        .selected_mic_name()
+                        .unwrap_or_else(|| "Standard-Mikrofon".to_string());
+                    ui.label(
+                        RichText::new(format!("✓ Mikrofon aktiv (WASAPI/CPAL): {mic_label}"))
+                            .color(STATUS_OK),
+                    );
+                } else {
+                    let err_txt = self
+                        .audio_monitor
+                        .mic_error()
+                        .unwrap_or("Kein Mikrofonzugriff");
+                    ui.label(
+                        RichText::new(format!("✗ Mikrofon-Problem: {err_txt}")).color(STATUS_ERR),
+                    );
                 }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Geräte & FFmpeg neu prüfen").clicked() {
+                        self.refresh_devices();
+                    }
+                    #[cfg(target_os = "windows")]
+                    if ui.button("Windows Mikrofon-Datenschutz öffnen").clicked() {
+                        let _ = opener::open("ms-settings:privacy-microphone");
+                    }
+                });
             });
     }
 
@@ -2927,7 +3028,7 @@ impl ScreencraftApp {
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.label(
-                    RichText::new("Screencraft v0.1.0")
+                    RichText::new("Screencraft v0.2.0")
                         .size(18.0)
                         .strong()
                         .color(ACCENT_BLUE),

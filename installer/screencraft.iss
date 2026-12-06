@@ -1,10 +1,10 @@
-; Inno Setup 6 Script für Screencraft (Windows x64 & ARM64)
+; Inno Setup 6 Script für Screencraft (Windows x64 & ARM64, inkl. gebündeltem FFmpeg)
 ; Aufruf-Beispiele:
-;   ISCC.exe /DMyArch=x64 /DMyExePath=..\target\x86_64-pc-windows-msvc\release\screencraft.exe installer\screencraft.iss
-;   ISCC.exe /DMyArch=arm64 /DMyExePath=..\target\aarch64-pc-windows-msvc\release\screencraft.exe installer\screencraft.iss
+;   ISCC.exe /DMyArch=x64 /DMyExePath=..\target\x86_64-pc-windows-msvc\release\screencraft.exe /DMyFfmpegPath=..\vendor\ffmpeg.exe installer\screencraft.iss
+;   ISCC.exe /DMyArch=arm64 /DMyExePath=..\target\aarch64-pc-windows-msvc\release\screencraft.exe /DMyFfmpegPath=..\vendor\ffmpeg.exe installer\screencraft.iss
 
 #define MyAppName "Screencraft"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "0.2.0"
 #define MyAppPublisher "lukashold"
 #define MyAppURL "https://github.com/lukashold/Screencraft"
 #define MyAppExeName "screencraft.exe"
@@ -19,6 +19,7 @@
 AppId={{8F3B5F2A-7E8A-4D2B-9E31-5B9B8E1A0C7D}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
+AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}
@@ -26,8 +27,8 @@ AppUpdatesURL={#MyAppURL}
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
+; Installation ohne Admin-Rechte -> kein unnötiger UAC-"Unbekannter Herausgeber"-Dialog!
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
 #if MyArch == "arm64"
 ArchitecturesAllowed=arm64
 ArchitecturesInstallIn64BitMode=arm64
@@ -42,6 +43,15 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 UninstallDisplayIcon={app}\{#MyAppExeName}
+VersionInfoVersion=0.2.0.0
+VersionInfoCompany={#MyAppPublisher}
+VersionInfoDescription={#MyAppName} Installer
+VersionInfoProductName={#MyAppName}
+VersionInfoProductVersion={#MyAppVersion}
+#ifdef MySignTool
+SignTool={#MySignTool}
+SignedUninstaller=yes
+#endif
 
 [Languages]
 Name: "german"; MessagesFile: "compiler:Languages\German.isl"
@@ -54,6 +64,9 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "{#MyExePath}"; DestDir: "{app}"; DestName: "{#MyAppExeName}"; Flags: ignoreversion
+#ifdef MyFfmpegPath
+Source: "{#MyFfmpegPath}"; DestDir: "{app}"; DestName: "ffmpeg.exe"; Flags: ignoreversion
+#endif
 Source: "..\assets\screencraft.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 

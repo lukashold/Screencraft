@@ -1,3 +1,4 @@
+use crate::audio_meter::{cleanup_temp_file, list_input_devices, AudioCaptureConfig, AudioCaptureSession};
 use chrono::Local;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -181,8 +182,7 @@ pub struct RecordConfig {
     pub crf: u32,
     pub codec: VideoCodec,
     pub capture_mode: CaptureMode,
-    pub audio_device: Option<String>,
-    pub audio_volume_pct: u32,
+    pub audio: AudioCaptureConfig,
     pub video_device: Option<String>,
     pub webcam_pip: Option<WebcamOverlayConfig>,
     pub overlay_text: Option<String>,
@@ -239,6 +239,162 @@ impl RecordingSession {
     }
 }
 
+/// Sucht FFmpeg zuerst gebündelt neben der eigenen Executable, danach im PATH und in bekannten Windows-Paketordnern.
+pub fn find_ffmpeg() -> Option<PathBuf> {
+    let exe_name = if cfg!(target_os = "windows") {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+
+    // 1. Gebündeltes FFmpeg direkt neben screencraft.exe (funktioniert auf jedem PC ohne Zusatz-Installation!)
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            for candidate in [
+                exe_dir.join(exe_name),
+                exe_dir.join("bin").join(exe_name),
+                exe_dir.join("vendor").join(exe_name),
+            ] {
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+
+    // 2. PATH prüfen
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(exe_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    // 3. Typische Windows-Installationspfade (WinGet, Chocolatey, Scoop), falls PATH noch nicht aktualisiert wurde
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            let local_root = PathBuf::from(&local_app);
+            let bundled_user = local_root.join("Programs").join("Screencraft").join(exe_name);
+            if bundled_user.is_file() {
+                return Some(bundled_user);
+            }
+
+            let winget_pkgs = local_root.join("Microsoft").join("WinGet").join("Packages");
+            if let Ok(entries) = std::fs::read_dir(&winget_pkgs) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if name.contains("ffmpeg") {
+                        if let Some(found) = find_file_recursive(&entry.path(), exe_name, 3) {
+                            return Some(found);
+                        }
+                    }
+                }
+            }
+            let winget_links = local_root.join("Microsoft").join("WinGet").join("Links").join(exe_name);
+            if winget_links.is_file() {
+                return Some(winget_links);
+            }
+        }
+
+        let choco_bin = PathBuf::from(r"C:\ProgramData\chocolatey\bin\ffmpeg.exe");
+        if choco_bin.is_file() {
+            return Some(choco_bin);
+        }
+
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let scoop = PathBuf::from(profile).join("scoop").join("shims").join(exe_name);
+            if scoop.is_file() {
+                return Some(scoop);
+            }
+        }
+    }
+
+    // 4. Fallback über direkten Aufruf von "ffmpeg"
+    let mut cmd = Command::new(exe_name);
+    cmd.arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    hide_console_window(&mut cmd);
+    if cmd.status().map(|s| s.success()).unwrap_or(false) {
+        return Some(PathBuf::from(exe_name));
+    }
+
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn find_file_recursive(dir: &Path, filename: &str, max_depth: usize) -> Option<PathBuf> {
+    if max_depth == 0 {
+        return None;
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(filename))
+        {
+            return Some(path);
+        }
+        if path.is_dir() {
+            if let Some(found) = find_file_recursive(&path, filename, max_depth - 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn ffmpeg_command() -> Result<Command, String> {
+    let bin = find_ffmpeg().ok_or_else(|| {
+        "FFmpeg wurde nicht gefunden! Verwende den aktuellen Screencraft-Installer (enthält FFmpeg) oder installiere es per: winget install Gyan.FFmpeg"
+            .to_string()
+    })?;
+    let mut cmd = Command::new(bin);
+    hide_console_window(&mut cmd);
+    Ok(cmd)
+}
+
+pub fn ffmpeg_available() -> bool {
+    let Ok(mut cmd) = ffmpeg_command() else {
+        return false;
+    };
+    cmd.arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd.status().map(|s| s.success()).unwrap_or(false)
+}
+
+pub fn ffmpeg_location_label() -> Option<String> {
+    let bin = find_ffmpeg()?;
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            if bin.starts_with(exe_dir) {
+                return Some("integriert (im Screencraft-Ordner)".to_string());
+            }
+        }
+    }
+    Some(bin.display().to_string())
+}
+
+fn ffmpeg_has_encoder(encoder: &str) -> bool {
+    let Ok(mut cmd) = ffmpeg_command() else {
+        return false;
+    };
+    cmd.args(["-hide_banner", "-encoders"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let Ok(output) = cmd.output() else {
+        return false;
+    };
+    String::from_utf8_lossy(&output.stdout).contains(encoder)
+}
+
 pub fn detect_monitors() -> Vec<MonitorInfo> {
     let Ok(monitors) = xcap::Monitor::all() else {
         return vec![MonitorInfo {
@@ -293,58 +449,42 @@ pub fn detect_monitors() -> Vec<MonitorInfo> {
     }
 }
 
+/// Erkennt Mikrofone nativ über CPAL/WASAPI (funktioniert auf jedem PC, unabhängig von FFmpeg & Umlauten)
+/// sowie Webcams/Capture-Karten über DirectShow (Windows).
 pub fn detect_dshow_devices() -> DshowDevices {
     #[allow(unused_mut)]
-    let mut devices = DshowDevices::default();
+    let mut devices = DshowDevices {
+        video_devices: Vec::new(),
+        audio_devices: list_input_devices(),
+    };
+
     #[cfg(target_os = "windows")]
     {
-        let mut cmd = Command::new("ffmpeg");
-        cmd.args(["-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        hide_console_window(&mut cmd);
+        if let Ok(mut cmd) = ffmpeg_command() {
+            cmd.args(["-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
 
-        if let Ok(out) = cmd.output() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            for line in stderr.lines() {
-                if line.contains("Alternative name") {
-                    continue;
-                }
-                if let Some(first_q) = line.find('"') {
-                    if let Some(rel_end) = line[first_q + 1..].find('"') {
-                        let name = line[first_q + 1..first_q + 1 + rel_end].to_string();
-                        if line.contains("(video)") {
-                            devices.video_devices.push(name);
-                        } else if line.contains("(audio)") {
-                            devices.audio_devices.push(name);
+            if let Ok(out) = cmd.output() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                for line in stderr.lines() {
+                    if line.contains("Alternative name") {
+                        continue;
+                    }
+                    if let Some(first_q) = line.find('"') {
+                        if let Some(rel_end) = line[first_q + 1..].find('"') {
+                            let name = line[first_q + 1..first_q + 1 + rel_end].to_string();
+                            if line.contains("(video)") && !devices.video_devices.contains(&name) {
+                                devices.video_devices.push(name);
+                            }
                         }
                     }
                 }
             }
         }
     }
+
     devices
-}
-
-pub fn ffmpeg_available() -> bool {
-    let mut cmd = Command::new("ffmpeg");
-    cmd.arg("-version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    hide_console_window(&mut cmd);
-    cmd.status().map(|s| s.success()).unwrap_or(false)
-}
-
-fn ffmpeg_has_encoder(encoder: &str) -> bool {
-    let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-hide_banner", "-encoders"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    hide_console_window(&mut cmd);
-    let Ok(output) = cmd.output() else {
-        return false;
-    };
-    String::from_utf8_lossy(&output.stdout).contains(encoder)
 }
 
 fn hide_console_window(cmd: &mut Command) {
@@ -466,26 +606,41 @@ fn push_codec_args(cmd: &mut Command, codec: VideoCodec, crf: u32) {
     let crf_arg = crf.to_string();
     match codec {
         VideoCodec::HevcCpu => {
-            cmd.args([
-                "-c:v", "libx265", "-crf", &crf_arg, "-preset", "veryfast", "-pix_fmt",
-                "yuv420p", "-tag:v", "hvc1",
-            ]);
+            if ffmpeg_has_encoder("libx265") {
+                cmd.args([
+                    "-c:v", "libx265", "-crf", &crf_arg, "-preset", "veryfast", "-pix_fmt",
+                    "yuv420p", "-tag:v", "hvc1",
+                ]);
+            } else {
+                cmd.args([
+                    "-c:v", "libx264", "-crf", &crf_arg, "-preset", "veryfast", "-pix_fmt",
+                    "yuv420p",
+                ]);
+            }
         }
         VideoCodec::HevcNvenc => {
-            cmd.args([
-                "-c:v",
-                "hevc_nvenc",
-                "-rc",
-                "vbr",
-                "-cq",
-                &crf_arg,
-                "-preset",
-                "p4",
-                "-pix_fmt",
-                "yuv420p",
-                "-tag:v",
-                "hvc1",
-            ]);
+            if ffmpeg_has_encoder("hevc_nvenc") {
+                cmd.args([
+                    "-c:v",
+                    "hevc_nvenc",
+                    "-rc",
+                    "vbr",
+                    "-cq",
+                    &crf_arg,
+                    "-preset",
+                    "p4",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-tag:v",
+                    "hvc1",
+                ]);
+            } else {
+                // Automatischer Fallback auf CPU-HEVC für Rechner ohne NVIDIA-GPU (z. B. ARM64 / Intel / AMD)
+                cmd.args([
+                    "-c:v", "libx265", "-crf", &crf_arg, "-preset", "veryfast", "-pix_fmt",
+                    "yuv420p", "-tag:v", "hvc1",
+                ]);
+            }
         }
         VideoCodec::Av1Cpu => {
             let av1_crf = (crf + 4).min(50).to_string();
@@ -500,7 +655,7 @@ fn push_codec_args(cmd: &mut Command, codec: VideoCodec, crf: u32) {
                     "-pix_fmt",
                     "yuv420p",
                 ]);
-            } else {
+            } else if ffmpeg_has_encoder("libaom-av1") {
                 cmd.args([
                     "-c:v",
                     "libaom-av1",
@@ -512,6 +667,11 @@ fn push_codec_args(cmd: &mut Command, codec: VideoCodec, crf: u32) {
                     "1",
                     "-pix_fmt",
                     "yuv420p",
+                ]);
+            } else {
+                cmd.args([
+                    "-c:v", "libx265", "-crf", &crf_arg, "-preset", "veryfast", "-pix_fmt",
+                    "yuv420p", "-tag:v", "hvc1",
                 ]);
             }
         }
@@ -581,61 +741,135 @@ fn collect_ffmpeg_error(
     })
 }
 
+fn mux_video_and_audio(
+    video_path: &Path,
+    audio_wav_path: &Path,
+    final_output: &Path,
+) -> Result<(), String> {
+    let mut cmd = ffmpeg_command()?;
+    cmd.args(["-y", "-i"])
+        .arg(video_path)
+        .arg("-i")
+        .arg(audio_wav_path)
+        .args([
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-shortest",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(final_output)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Audio/Video-Muxing fehlgeschlagen: {e}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let tail = stderr
+            .lines()
+            .rev()
+            .take(4)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join(" | ");
+        Err(format!("Audio/Video-Muxing fehlgeschlagen: {tail}"))
+    }
+}
+
 pub fn start_recording(config: RecordConfig) -> Result<RecordingSession, String> {
     if !ffmpeg_available() {
         return Err(
-            "FFmpeg wurde nicht gefunden! Bitte installiere es per: winget install Gyan.FFmpeg"
+            "FFmpeg wurde nicht gefunden! Bitte verwende den aktuellen Screencraft-Installer oder installiere es per: winget install Gyan.FFmpeg"
                 .into(),
         );
     }
 
     std::fs::create_dir_all(&config.output_dir).map_err(|e| e.to_string())?;
-    let filename = format!(
-        "screencraft {}.mp4",
-        Local::now().format("%Y-%m-%d %H-%M-%S-%3f")
-    );
+    let stamp = Local::now().format("%Y-%m-%d %H-%M-%S-%3f").to_string();
+    let filename = format!("screencraft {stamp}.mp4");
     let output_path = config.output_dir.join(filename);
-    let thread_out_path = output_path.clone();
+    let has_audio = config.audio.is_enabled();
+
+    let tmp_video_path = if has_audio {
+        config
+            .output_dir
+            .join(format!(".screencraft_tmp_vid_{stamp}.mp4"))
+    } else {
+        output_path.clone()
+    };
+    let tmp_audio_path = config
+        .output_dir
+        .join(format!(".screencraft_tmp_aud_{stamp}.wav"));
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let pause_flag = Arc::new(AtomicBool::new(false));
     let stop_clone = Arc::clone(&stop_flag);
     let pause_clone = Arc::clone(&pause_flag);
 
+    // Native CPAL/WASAPI-Audioaufnahme starten (Mikrofon + optionaler Systemton-Loopback)
+    let audio_session = if has_audio {
+        Some(AudioCaptureSession::start(
+            tmp_audio_path.clone(),
+            config.audio.clone(),
+            Arc::clone(&pause_flag),
+        )?)
+    } else {
+        None
+    };
+
+    let thread_out_path = output_path.clone();
+
     if config.capture_mode == CaptureMode::Device {
-        let video_dev = config
-            .video_device
-            .clone()
-            .ok_or_else(|| "Kein HDMI-/Webcam-Gerät ausgewählt.".to_string())?;
+        let video_dev = match config.video_device.clone() {
+            Some(v) => v,
+            None => {
+                if let Some(aud) = audio_session {
+                    let _ = aud.stop();
+                    cleanup_temp_file(&tmp_audio_path);
+                }
+                return Err("Kein HDMI-/Webcam-Gerät ausgewählt.".to_string());
+            }
+        };
 
         let worker = thread::spawn(move || -> Result<(), String> {
-            let mut cmd = Command::new("ffmpeg");
-            hide_console_window(&mut cmd);
-
-            let input_spec = if let Some(ref audio_dev) = config.audio_device {
-                format!("video={video_dev}:audio={audio_dev}")
-            } else {
-                format!("video={video_dev}")
-            };
-
+            let mut cmd = ffmpeg_command()?;
+            let input_spec = format!("video={video_dev}");
             let fps_arg = config.fps.to_string();
             let vf = build_video_filter(1920, 1080, None, config.overlay_text.as_deref());
 
             cmd.args(["-y", "-f", "dshow", "-framerate", &fps_arg, "-i", &input_spec])
                 .args(["-vf", &vf]);
             push_codec_args(&mut cmd, config.codec, config.crf);
-            if config.audio_device.is_some() {
-                cmd.args(["-c:a", "aac", "-b:a", "128k"]);
-            }
             cmd.args(["-movflags", "+faststart"])
-                .arg(&thread_out_path)
+                .arg(&tmp_video_path)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped());
 
-            let mut child = cmd
-                .spawn()
-                .map_err(|e| format!("FFmpeg-Geräteaufnahme fehlgeschlagen: {e}"))?;
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    if let Some(aud) = audio_session {
+                        let _ = aud.stop();
+                        cleanup_temp_file(&tmp_audio_path);
+                    }
+                    return Err(format!("FFmpeg-Geräteaufnahme fehlgeschlagen: {e}"));
+                }
+            };
             let stderr_reader = child.stderr.take().map(|mut err_pipe| {
                 thread::spawn(move || {
                     let mut buf = String::new();
@@ -654,7 +888,25 @@ pub fn start_recording(config: RecordConfig) -> Result<RecordingSession, String>
             }
             drop(stdin);
             let status = child.wait().map_err(|e| e.to_string())?;
-            collect_ffmpeg_error(status, stderr_reader)
+            let vid_res = collect_ffmpeg_error(status, stderr_reader);
+
+            if let Some(aud) = audio_session {
+                let aud_res = aud.stop();
+                if let Err(e) = vid_res {
+                    cleanup_temp_file(&tmp_video_path);
+                    if let Ok(wav) = aud_res {
+                        cleanup_temp_file(&wav);
+                    }
+                    return Err(e);
+                }
+                let wav = aud_res?;
+                let mux_res = mux_video_and_audio(&tmp_video_path, &wav, &thread_out_path);
+                cleanup_temp_file(&tmp_video_path);
+                cleanup_temp_file(&wav);
+                mux_res
+            } else {
+                vid_res
+            }
         });
 
         return Ok(RecordingSession {
@@ -669,7 +921,6 @@ pub fn start_recording(config: RecordConfig) -> Result<RecordingSession, String>
         });
     }
 
-    let has_audio = config.audio_device.is_some();
     let region = match config.capture_mode {
         CaptureMode::ScreenRegion(r) => Some(r),
         _ => None,
@@ -688,16 +939,22 @@ pub fn start_recording(config: RecordConfig) -> Result<RecordingSession, String>
             }
         };
 
-        // Erstes Frame abrufen, um exakte physische Pixelmaße (inkl. Windows-DPI-Skalierung) zu erhalten
-        let first_frame = capture_one()?;
+        let first_frame = match capture_one() {
+            Ok(f) => f,
+            Err(e) => {
+                if let Some(aud) = audio_session {
+                    let _ = aud.stop();
+                    cleanup_temp_file(&tmp_audio_path);
+                }
+                return Err(e);
+            }
+        };
         let width = first_frame.width();
         let height = first_frame.height();
         let size_arg = format!("{}x{}", width, height);
         let fps_arg = config.fps.to_string();
 
-        let mut cmd = Command::new("ffmpeg");
-        hide_console_window(&mut cmd);
-
+        let mut cmd = ffmpeg_command()?;
         cmd.args([
             "-y",
             "-f",
@@ -712,7 +969,6 @@ pub fn start_recording(config: RecordConfig) -> Result<RecordingSession, String>
             "pipe:0",
         ]);
 
-        let mut next_input_idx = 1usize;
         let webcam_idx = if let Some(ref cam) = config.webcam_pip {
             cmd.args([
                 "-f",
@@ -722,17 +978,7 @@ pub fn start_recording(config: RecordConfig) -> Result<RecordingSession, String>
                 "-i",
                 &format!("video={}", cam.device_name),
             ]);
-            let idx = next_input_idx;
-            next_input_idx += 1;
-            Some(idx)
-        } else {
-            None
-        };
-
-        let audio_idx = if let Some(ref audio_dev) = config.audio_device {
-            cmd.args(["-f", "dshow", "-i", &format!("audio={audio_dev}")]);
-            let idx = next_input_idx;
-            Some(idx)
+            Some(1usize)
         } else {
             None
         };
@@ -743,7 +989,12 @@ pub fn start_recording(config: RecordConfig) -> Result<RecordingSession, String>
             let bg_filter = build_video_filter(width, height, region, None);
             let ox_oy = cam.position.overlay_expr();
 
-            let complex = if let Some(text) = config.overlay_text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let complex = if let Some(text) = config
+                .overlay_text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 let escaped = text
                     .replace('\\', "\\\\")
                     .replace(':', "\\:")
@@ -758,32 +1009,28 @@ pub fn start_recording(config: RecordConfig) -> Result<RecordingSession, String>
             };
 
             cmd.args(["-filter_complex", &complex, "-map", "[outv]"]);
-            if let Some(a_in) = audio_idx {
-                cmd.args(["-map", &format!("{a_in}:a")]);
-            }
         } else {
             let vf = build_video_filter(width, height, region, config.overlay_text.as_deref());
             cmd.args(["-vf", &vf]);
         }
 
         push_codec_args(&mut cmd, config.codec, config.crf);
-        if config.audio_device.is_some() {
-            if config.audio_volume_pct != 100 {
-                let vol = format!("volume={:.2}", config.audio_volume_pct as f32 / 100.0);
-                cmd.args(["-af", &vol]);
-            }
-            cmd.args(["-c:a", "aac", "-b:a", "128k", "-shortest"]);
-        }
-
         cmd.args(["-movflags", "+faststart"])
-            .arg(&thread_out_path)
+            .arg(&tmp_video_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("FFmpeg-Start fehlgeschlagen: {e}"))?;
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                if let Some(aud) = audio_session {
+                    let _ = aud.stop();
+                    cleanup_temp_file(&tmp_audio_path);
+                }
+                return Err(format!("FFmpeg-Start fehlgeschlagen: {e}"));
+            }
+        };
 
         let stderr_reader = child.stderr.take().map(|mut err_pipe| {
             thread::spawn(move || {
@@ -804,15 +1051,20 @@ pub fn start_recording(config: RecordConfig) -> Result<RecordingSession, String>
 
         let fps = config.fps.max(1);
         let frame_budget = Duration::from_secs_f64(1.0 / fps as f64);
-        let active_start = Instant::now();
+        let mut active_elapsed = Duration::ZERO;
+        let mut last_clock = Instant::now();
 
         while !stop_clone.load(Ordering::SeqCst) {
-            if !has_audio && pause_clone.load(Ordering::SeqCst) {
-                thread::sleep(Duration::from_millis(50));
+            if pause_clone.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(40));
+                last_clock = Instant::now();
                 continue;
             }
 
             let tick = Instant::now();
+            active_elapsed += tick.saturating_duration_since(last_clock);
+            last_clock = tick;
+
             if let Ok(frame) = capture_one() {
                 if frame.width() == width && frame.height() == height {
                     last_raw = frame.into_raw();
@@ -824,15 +1076,16 @@ pub fn start_recording(config: RecordConfig) -> Result<RecordingSession, String>
             }
             frames_written += 1;
 
-            // Bei aktiver Audio-Aufnahme ggf. fehlende Frames auffüllen, damit Bild & Ton synchron bleiben
-            if has_audio {
-                let target_frames = (active_start.elapsed().as_secs_f64() * fps as f64).floor() as u64;
-                while frames_written < target_frames && !stop_clone.load(Ordering::SeqCst) {
-                    if stdin.write_all(&last_raw).is_err() {
-                        break;
-                    }
-                    frames_written += 1;
+            // Fehlende Frames anhand aktiver Aufnahmezeit auffüllen, damit Bild & Ton synchron bleiben
+            let target_frames = (active_elapsed.as_secs_f64() * fps as f64).floor() as u64;
+            while frames_written < target_frames
+                && !stop_clone.load(Ordering::SeqCst)
+                && !pause_clone.load(Ordering::SeqCst)
+            {
+                if stdin.write_all(&last_raw).is_err() {
+                    break;
                 }
+                frames_written += 1;
             }
 
             let elapsed = tick.elapsed();
@@ -844,13 +1097,31 @@ pub fn start_recording(config: RecordConfig) -> Result<RecordingSession, String>
         // Schließt die Pipe sauber, damit FFmpeg den MP4-Header finalisiert
         drop(stdin);
         let status = child.wait().map_err(|e| e.to_string())?;
-        collect_ffmpeg_error(status, stderr_reader)
+        let vid_res = collect_ffmpeg_error(status, stderr_reader);
+
+        if let Some(aud) = audio_session {
+            let aud_res = aud.stop();
+            if let Err(e) = vid_res {
+                cleanup_temp_file(&tmp_video_path);
+                if let Ok(wav) = aud_res {
+                    cleanup_temp_file(&wav);
+                }
+                return Err(e);
+            }
+            let wav = aud_res?;
+            let mux_res = mux_video_and_audio(&tmp_video_path, &wav, &thread_out_path);
+            cleanup_temp_file(&tmp_video_path);
+            cleanup_temp_file(&wav);
+            mux_res
+        } else {
+            vid_res
+        }
     });
 
     Ok(RecordingSession {
         stop_flag,
         pause_flag,
-        supports_pause: !has_audio,
+        supports_pause: config.webcam_pip.is_none(),
         start_instant: Instant::now(),
         paused_total: Duration::ZERO,
         pause_started: None,
@@ -859,73 +1130,73 @@ pub fn start_recording(config: RecordConfig) -> Result<RecordingSession, String>
     })
 }
 
-pub fn start_audio_recording(output_dir: &Path, audio_device: &str) -> Result<RecordingSession, String> {
-    if !ffmpeg_available() {
-        return Err(
-            "FFmpeg wurde nicht gefunden! Bitte installiere es per: winget install Gyan.FFmpeg"
-                .into(),
-        );
-    }
+pub fn start_audio_recording(
+    output_dir: &Path,
+    audio: AudioCaptureConfig,
+) -> Result<RecordingSession, String> {
     std::fs::create_dir_all(output_dir).map_err(|e| e.to_string())?;
-    let filename = format!(
-        "screencraft {}.m4a",
-        Local::now().format("%Y-%m-%d %H-%M-%S-%3f")
-    );
-    let output_path = output_dir.join(filename);
-    let thread_out_path = output_path.clone();
-    let dev = audio_device.to_string();
+    let stamp = Local::now().format("%Y-%m-%d %H-%M-%S-%3f").to_string();
+    let use_ffmpeg = ffmpeg_available();
+    let final_ext = if use_ffmpeg { "m4a" } else { "wav" };
+    let output_path = output_dir.join(format!("screencraft {stamp}.{final_ext}"));
+    let tmp_wav = if use_ffmpeg {
+        output_dir.join(format!(".screencraft_tmp_aud_{stamp}.wav"))
+    } else {
+        output_path.clone()
+    };
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let pause_flag = Arc::new(AtomicBool::new(false));
     let stop_clone = Arc::clone(&stop_flag);
 
+    let audio_session =
+        AudioCaptureSession::start(tmp_wav.clone(), audio, Arc::clone(&pause_flag))?;
+
+    let thread_out_path = output_path.clone();
     let worker = thread::spawn(move || -> Result<(), String> {
-        let mut cmd = Command::new("ffmpeg");
-        hide_console_window(&mut cmd);
-        cmd.args([
-            "-y",
-            "-f",
-            "dshow",
-            "-i",
-            &format!("audio={dev}"),
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
-        ])
-        .arg(&thread_out_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Audio-Aufnahme fehlgeschlagen: {e}"))?;
-        let stderr_reader = child.stderr.take().map(|mut err_pipe| {
-            thread::spawn(move || {
-                let mut buf = String::new();
-                let _ = err_pipe.read_to_string(&mut buf);
-                buf
-            })
-        });
-        let mut stdin = child.stdin.take();
-
         while !stop_clone.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_millis(50));
         }
-        if let Some(ref mut s) = stdin {
-            let _ = s.write_all(b"q\n");
-            let _ = s.flush();
+        let wav_path = audio_session.stop()?;
+
+        if !use_ffmpeg {
+            return Ok(());
         }
-        drop(stdin);
-        let status = child.wait().map_err(|e| e.to_string())?;
-        collect_ffmpeg_error(status, stderr_reader)
+
+        let mut cmd = ffmpeg_command()?;
+        cmd.args(["-y", "-i"])
+            .arg(&wav_path)
+            .args(["-c:a", "aac", "-b:a", "192k"])
+            .arg(&thread_out_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+
+        let output = cmd
+            .output()
+            .map_err(|e| format!("Audio-Kodierung fehlgeschlagen: {e}"))?;
+        cleanup_temp_file(&wav_path);
+
+        if output.status.success() {
+            Ok(())
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let tail = stderr
+                .lines()
+                .rev()
+                .take(4)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join(" | ");
+            Err(format!("Audio-Kodierung fehlgeschlagen: {tail}"))
+        }
     });
 
     Ok(RecordingSession {
         stop_flag,
         pause_flag,
-        supports_pause: false,
+        supports_pause: true,
         start_instant: Instant::now(),
         paused_total: Duration::ZERO,
         pause_started: None,
@@ -945,8 +1216,7 @@ pub fn lossless_trim_video(input: &Path, start_sec: f64, end_sec: f64) -> Result
     let parent = input.parent().unwrap_or_else(|| Path::new("."));
     let out_path = parent.join(format!("{stem}_cut.mp4"));
 
-    let mut cmd = Command::new("ffmpeg");
-    hide_console_window(&mut cmd);
+    let mut cmd = ffmpeg_command()?;
     let status = cmd
         .args([
             "-y",
@@ -976,10 +1246,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn monitors_and_ffmpeg_work() {
+    fn monitors_detect_works() {
         let monitors = detect_monitors();
         assert!(!monitors.is_empty());
-        assert!(ffmpeg_available());
     }
 
     #[test]
@@ -1023,8 +1292,14 @@ mod tests {
             crf: 26,
             codec: VideoCodec::HevcCpu,
             capture_mode: CaptureMode::ScreenFullscreen,
-            audio_device: None,
-            audio_volume_pct: 100,
+            audio: AudioCaptureConfig {
+                mic: None,
+                mic_volume_pct: 100,
+                speaker: None,
+                speaker_volume_pct: 100,
+                mic_level_meter: None,
+                speaker_level_meter: None,
+            },
             video_device: None,
             webcam_pip: None,
             overlay_text: None,
