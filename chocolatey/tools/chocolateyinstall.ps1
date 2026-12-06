@@ -3,11 +3,11 @@ $ErrorActionPreference = 'Stop'
 $isArm64 = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq [System.Runtime.InteropServices.Architecture]::Arm64
 
 if ($isArm64) {
-  $url      = 'https://github.com/lukashold/Screencraft/releases/download/v0.1.0/Screencraft-Setup-0.1.0-arm64.exe'
-  $checksum = '016F371F6EE52231ED965308935CB9B744C1A4BBFF15C5CBD15CFFA3A21FE5DD'
+  $url      = 'https://github.com/lukashold/Screencraft/releases/download/v0.2.0/Screencraft-Setup-0.2.0-arm64.exe'
+  $checksum = '79B4B04F80459FB10661DF652BDFD305C9714C6FBD91D0F5EE4FCB8D19302672'
 } else {
-  $url      = 'https://github.com/lukashold/Screencraft/releases/download/v0.1.0/Screencraft-Setup-0.1.0-x64.exe'
-  $checksum = '95B58390CEF66F18A14190B491D88ECFB42EAE3D27159959B41C6D3A976C9F52'
+  $url      = 'https://github.com/lukashold/Screencraft/releases/download/v0.2.0/Screencraft-Setup-0.2.0-x64.exe'
+  $checksum = '472FBA22610A9EA8467D9CE9450F553D386A5F0CE9E7AB9D8FDB030290823EF2'
 }
 
 $packageArgs = @{
