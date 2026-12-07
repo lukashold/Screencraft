@@ -487,26 +487,30 @@ impl ScreencraftApp {
     }
 
     fn handle_overlay_events(&mut self) {
-        if let Ok(mut st) = self.overlay_bridge.pending_status.lock() {
-            if let Some((msg, is_err, saved_path)) = st.take() {
-                if let Some(path) = saved_path {
-                    let ext = path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| e.to_ascii_lowercase())
-                        .unwrap_or_default();
-                    self.start_tab = match ext.as_str() {
-                        "webp" | "png" | "jpg" | "jpeg" => StartTab::Bilder,
-                        "m4a" | "wav" => StartTab::Audios,
-                        _ => StartTab::Videos,
-                    };
-                    self.refresh_entries();
-                    if let Some(idx) = self.entries.iter().position(|e| e.path == path) {
-                        self.selected_entry = Some(idx);
-                    }
+        let pending = self
+            .overlay_bridge
+            .pending_status
+            .lock()
+            .ok()
+            .and_then(|mut st| st.take());
+        if let Some((msg, is_err, saved_path)) = pending {
+            if let Some(path) = saved_path {
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .unwrap_or_default();
+                self.start_tab = match ext.as_str() {
+                    "webp" | "png" | "jpg" | "jpeg" => StartTab::Bilder,
+                    "m4a" | "wav" => StartTab::Audios,
+                    _ => StartTab::Videos,
+                };
+                self.refresh_entries();
+                if let Some(idx) = self.entries.iter().position(|e| e.path == path) {
+                    self.selected_entry = Some(idx);
                 }
-                self.set_status(msg, is_err);
             }
+            self.set_status(msg, is_err);
         }
 
         for ev in self.border_overlay.drain_events() {
