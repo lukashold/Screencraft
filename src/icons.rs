@@ -274,3 +274,54 @@ pub fn draw_vertical_vu_meter(ui: &mut egui::Ui, level: f32, warm_orange: bool) 
         ui.painter().rect_filled(seg_rect, CornerRadius::ZERO, col);
     }
 }
+
+/// Scharfer Vektor-Haken (vermeidet fehlende Unicode-Glyphen ☐ in egui-Standardfonts).
+pub fn draw_checkmark_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let st = Stroke::new(2.0_f32, color);
+    let p1 = Pos2::new(center.x - size * 0.45, center.y + size * 0.02);
+    let p2 = Pos2::new(center.x - size * 0.12, center.y + size * 0.38);
+    let p3 = Pos2::new(center.x + size * 0.50, center.y - size * 0.36);
+    painter.line_segment([p1, p2], st);
+    painter.line_segment([p2, p3], st);
+}
+
+/// Scharfes Vektor-Kreuz (z. B. für Fehler- oder Aus-Status).
+pub fn draw_cross_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let r = size * 0.38;
+    let st = Stroke::new(1.8_f32, color);
+    painter.line_segment(
+        [Pos2::new(center.x - r, center.y - r), Pos2::new(center.x + r, center.y + r)],
+        st,
+    );
+    painter.line_segment(
+        [Pos2::new(center.x + r, center.y - r), Pos2::new(center.x - r, center.y + r)],
+        st,
+    );
+}
+
+/// Kleines durchgestrichenes Kreis-Icon für "Ausgeschaltet".
+pub fn draw_mute_circle_icon(painter: &Painter, center: Pos2, color: Color32) {
+    let r = 5.5_f32;
+    let st = Stroke::new(1.5_f32, color);
+    painter.circle_stroke(center, r, st);
+    painter.line_segment(
+        [
+            Pos2::new(center.x - r * 0.68, center.y - r * 0.68),
+            Pos2::new(center.x + r * 0.68, center.y + r * 0.68),
+        ],
+        st,
+    );
+}
+
+/// Kleines Regler-Icon für "Erweiterte Einstellungen...".
+pub fn draw_sliders_icon(painter: &Painter, center: Pos2, color: Color32) {
+    let st = Stroke::new(1.3_f32, color);
+    for (dy, knob_dx) in [(-3.5_f32, -2.5_f32), (0.0_f32, 2.5_f32), (3.5_f32, -1.0_f32)] {
+        let y = center.y + dy;
+        painter.line_segment(
+            [Pos2::new(center.x - 6.0, y), Pos2::new(center.x + 6.0, y)],
+            st,
+        );
+        painter.circle_filled(Pos2::new(center.x + knob_dx, y), 1.9, color);
+    }
+}

@@ -14,9 +14,10 @@ use eframe::egui::{
 };
 use i18n::{strings, Language};
 use icons::{
-    draw_camera_icon, draw_chevron, draw_gamepad_icon, draw_hdmi_icon, draw_mic_icon,
-    draw_monitor_icon, draw_mouse_click_icon, draw_pause_icon, draw_speaker_icon,
-    draw_text_t_icon, draw_vertical_vu_meter, draw_webcam_icon,
+    draw_camera_icon, draw_checkmark_icon, draw_chevron, draw_cross_icon, draw_gamepad_icon,
+    draw_hdmi_icon, draw_mic_icon, draw_monitor_icon, draw_mouse_click_icon, draw_mute_circle_icon,
+    draw_pause_icon, draw_sliders_icon, draw_speaker_icon, draw_text_t_icon,
+    draw_vertical_vu_meter, draw_webcam_icon,
 };
 use recorder::{
     capture_target_rgba, combined_monitors_bounds, detect_dshow_devices, detect_monitors,
@@ -966,20 +967,6 @@ impl ScreencraftApp {
                             .strong()
                             .color(REC_RED),
                     );
-                    ui.add_space(6.0);
-                    Frame::default()
-                        .fill(Color32::from_rgb(28, 32, 38))
-                        .corner_radius(CornerRadius::same(2))
-                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                        .inner_margin(Margin::symmetric(6, 2))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new("PERSONAL")
-                                    .size(9.5)
-                                    .strong()
-                                    .color(TEXT_MUTED),
-                            );
-                        });
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
@@ -1409,120 +1396,73 @@ impl ScreencraftApp {
                                 resp,
                                 egui::PopupCloseBehavior::CloseOnClickOutside,
                                 |ui| {
-                                    Frame::default()
-                                        .fill(Color32::from_rgb(66, 95, 138))
-                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 56, 84)))
-                                        .inner_margin(Margin::same(8))
-                                        .show(ui, |ui| {
-                                            ui.set_min_width(290.0);
-                                            ui.horizontal(|ui| {
-                                                let (ir, _) = ui.allocate_exact_size(
-                                                    Vec2::new(22.0, 20.0),
-                                                    Sense::hover(),
-                                                );
-                                                draw_speaker_icon(
-                                                    ui.painter(),
-                                                    ir.center(),
-                                                    Color32::WHITE,
-                                                );
-                                                ui.add(
-                                                    egui::Slider::new(
-                                                        &mut self.speaker_volume_pct,
-                                                        0..=200,
-                                                    )
-                                                    .show_value(false),
-                                                );
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "{}%",
-                                                        self.speaker_volume_pct
-                                                    ))
-                                                    .color(Color32::WHITE),
-                                                );
-                                            });
-                                            ui.separator();
+                                    ui.set_min_width(336.0);
+                                    ui.set_max_width(356.0);
+                                    ui.spacing_mut().item_spacing.y = 4.0;
 
-                                            let def_prefix = if self.speaker_enabled
-                                                && self.selected_speaker.is_none()
-                                            {
-                                                "✓  "
-                                            } else {
-                                                "    "
-                                            };
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new(format!(
-                                                            "{def_prefix}Standard-Ausgabegerät"
-                                                        ))
-                                                        .color(Color32::WHITE),
-                                                    )
-                                                    .frame(false),
-                                                )
-                                                .clicked()
-                                            {
-                                                speaker_action = Some(Some(None));
-                                                ui.memory_mut(|m| m.close_popup());
-                                            }
+                                    draw_popup_volume_card(
+                                        ui,
+                                        false,
+                                        self.speaker_enabled,
+                                        &mut self.speaker_volume_pct,
+                                        speaker_level,
+                                        ACCENT_BLUE,
+                                    );
 
-                                            for (i, dev) in self.output_devices.iter().enumerate() {
-                                                let pref = if self.speaker_enabled
-                                                    && self.selected_speaker == Some(i)
-                                                {
-                                                    "✓  "
-                                                } else {
-                                                    "    "
-                                                };
-                                                if ui
-                                                    .add(
-                                                        egui::Button::new(
-                                                            RichText::new(format!("{pref}{dev}"))
-                                                                .color(Color32::WHITE),
-                                                        )
-                                                        .frame(false),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    speaker_action = Some(Some(Some(i)));
-                                                    ui.memory_mut(|m| m.close_popup());
-                                                }
-                                            }
+                                    ui.add_space(4.0);
+                                    draw_popup_section_header(ui, "AUSGABEGERÄT (SYSTEMTON)");
 
-                                            ui.separator();
-                                            let off_pref = if !self.speaker_enabled {
-                                                "✓  "
-                                            } else {
-                                                "    "
-                                            };
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new(format!(
-                                                            "{off_pref}Lautsprecher ausgeschaltet"
-                                                        ))
-                                                        .color(Color32::WHITE),
-                                                    )
-                                                    .frame(false),
-                                                )
-                                                .clicked()
-                                            {
-                                                speaker_action = Some(None);
-                                                ui.memory_mut(|m| m.close_popup());
-                                            }
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new("    Erweitert...")
-                                                            .color(Color32::WHITE),
-                                                    )
-                                                    .frame(false),
-                                                )
-                                                .clicked()
-                                            {
-                                                open_advanced = true;
-                                                ui.memory_mut(|m| m.close_popup());
-                                            }
-                                        });
+                                    if draw_popup_device_row(
+                                        ui,
+                                        "sp_row_default",
+                                        "Standard-Ausgabegerät",
+                                        Some("Folgt der Windows-Standardausgabe"),
+                                        self.speaker_enabled && self.selected_speaker.is_none(),
+                                        ACCENT_BLUE,
+                                    ) {
+                                        speaker_action = Some(Some(None));
+                                        ui.memory_mut(|m| m.close_popup());
+                                    }
+
+                                    for (i, dev) in self.output_devices.iter().enumerate() {
+                                        let (title, sub) = split_device_name(dev);
+                                        if draw_popup_device_row(
+                                            ui,
+                                            ("sp_row_dev", i),
+                                            title,
+                                            sub,
+                                            self.speaker_enabled && self.selected_speaker == Some(i),
+                                            ACCENT_BLUE,
+                                        ) {
+                                            speaker_action = Some(Some(Some(i)));
+                                            ui.memory_mut(|m| m.close_popup());
+                                        }
+                                    }
+
+                                    draw_popup_divider(ui);
+
+                                    if draw_popup_action_row(
+                                        ui,
+                                        "sp_row_off",
+                                        true,
+                                        "Lautsprecher ausschalten",
+                                        !self.speaker_enabled,
+                                        REC_RED,
+                                    ) {
+                                        speaker_action = Some(None);
+                                        ui.memory_mut(|m| m.close_popup());
+                                    }
+                                    if draw_popup_action_row(
+                                        ui,
+                                        "sp_row_adv",
+                                        false,
+                                        "Erweiterte Audio-Einstellungen...",
+                                        false,
+                                        ACCENT_BLUE,
+                                    ) {
+                                        open_advanced = true;
+                                        ui.memory_mut(|m| m.close_popup());
+                                    }
                                 },
                             );
                             if let Some(act) = speaker_action {
@@ -1638,108 +1578,76 @@ impl ScreencraftApp {
                                 resp,
                                 egui::PopupCloseBehavior::CloseOnClickOutside,
                                 |ui| {
-                                    Frame::default()
-                                        .fill(Color32::from_rgb(66, 95, 138))
-                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 56, 84)))
-                                        .inner_margin(Margin::same(8))
-                                        .show(ui, |ui| {
-                                            ui.set_min_width(290.0);
-                                            ui.horizontal(|ui| {
-                                                let (ir, _) = ui.allocate_exact_size(
-                                                    Vec2::new(22.0, 20.0),
-                                                    Sense::hover(),
-                                                );
-                                                draw_mic_icon(
-                                                    ui.painter(),
-                                                    ir.center(),
-                                                    Color32::WHITE,
-                                                );
-                                                ui.add(
-                                                    egui::Slider::new(
-                                                        &mut self.mic_volume_pct,
-                                                        0..=200,
-                                                    )
-                                                    .show_value(false),
-                                                );
+                                    ui.set_min_width(336.0);
+                                    ui.set_max_width(356.0);
+                                    ui.spacing_mut().item_spacing.y = 4.0;
+
+                                    draw_popup_volume_card(
+                                        ui,
+                                        true,
+                                        self.mic_enabled,
+                                        &mut self.mic_volume_pct,
+                                        mic_level,
+                                        PAUSE_AMBER,
+                                    );
+
+                                    ui.add_space(4.0);
+                                    draw_popup_section_header(ui, "MIKROFON (EINGABEGERÄT)");
+
+                                    if self.dshow.audio_devices.is_empty() {
+                                        Frame::default()
+                                            .fill(Color32::from_rgb(26, 30, 38))
+                                            .corner_radius(CornerRadius::same(6))
+                                            .inner_margin(Margin::same(10))
+                                            .show(ui, |ui| {
+                                                ui.set_min_width(ui.available_width());
                                                 ui.label(
-                                                    RichText::new(format!(
-                                                        "{}%",
-                                                        self.mic_volume_pct
-                                                    ))
-                                                    .color(Color32::WHITE),
+                                                    RichText::new("Keine Mikrofone erkannt.")
+                                                        .color(STATUS_ERR)
+                                                        .size(12.5),
                                                 );
                                             });
-                                            ui.separator();
-
-                                            if self.dshow.audio_devices.is_empty() {
-                                                ui.label(
-                                                    RichText::new("Keine Mikrofone gefunden.")
-                                                        .color(Color32::WHITE),
-                                                );
-                                            } else {
-                                                for (i, dev) in
-                                                    self.dshow.audio_devices.iter().enumerate()
-                                                {
-                                                    let pref = if self.mic_enabled
-                                                        && self.selected_audio == Some(i)
-                                                    {
-                                                        "✓  "
-                                                    } else {
-                                                        "    "
-                                                    };
-                                                    if ui
-                                                        .add(
-                                                            egui::Button::new(
-                                                                RichText::new(format!(
-                                                                    "{pref}{dev}"
-                                                                ))
-                                                                .color(Color32::WHITE),
-                                                            )
-                                                            .frame(false),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        changed_mic = Some(Some(i));
-                                                        ui.memory_mut(|m| m.close_popup());
-                                                    }
-                                                }
-                                            }
-
-                                            ui.separator();
-                                            let off_pref = if !self.mic_enabled {
-                                                "✓  "
-                                            } else {
-                                                "    "
-                                            };
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new(format!(
-                                                            "{off_pref}Mikrofon ausgeschaltet"
-                                                        ))
-                                                        .color(Color32::WHITE),
-                                                    )
-                                                    .frame(false),
-                                                )
-                                                .clicked()
-                                            {
-                                                changed_mic = Some(None);
+                                    } else {
+                                        for (i, dev) in self.dshow.audio_devices.iter().enumerate() {
+                                            let (title, sub) = split_device_name(dev);
+                                            if draw_popup_device_row(
+                                                ui,
+                                                ("mic_row_dev", i),
+                                                title,
+                                                sub,
+                                                self.mic_enabled && self.selected_audio == Some(i),
+                                                PAUSE_AMBER,
+                                            ) {
+                                                changed_mic = Some(Some(i));
                                                 ui.memory_mut(|m| m.close_popup());
                                             }
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new("    Erweitert...")
-                                                            .color(Color32::WHITE),
-                                                    )
-                                                    .frame(false),
-                                                )
-                                                .clicked()
-                                            {
-                                                open_advanced = true;
-                                                ui.memory_mut(|m| m.close_popup());
-                                            }
-                                        });
+                                        }
+                                    }
+
+                                    draw_popup_divider(ui);
+
+                                    if draw_popup_action_row(
+                                        ui,
+                                        "mic_row_off",
+                                        true,
+                                        "Mikrofon ausschalten",
+                                        !self.mic_enabled,
+                                        REC_RED,
+                                    ) {
+                                        changed_mic = Some(None);
+                                        ui.memory_mut(|m| m.close_popup());
+                                    }
+                                    if draw_popup_action_row(
+                                        ui,
+                                        "mic_row_adv",
+                                        false,
+                                        "Erweiterte Audio-Einstellungen...",
+                                        false,
+                                        ACCENT_BLUE,
+                                    ) {
+                                        open_advanced = true;
+                                        ui.memory_mut(|m| m.close_popup());
+                                    }
                                 },
                             );
                             if let Some(choice) = changed_mic {
@@ -2757,11 +2665,12 @@ impl ScreencraftApp {
                         .ffmpeg_info
                         .as_deref()
                         .unwrap_or("verfügbar");
-                    ui.label(RichText::new(format!("✓ FFmpeg bereit: {loc}")).color(STATUS_OK));
+                    draw_status_row(ui, true, &format!("FFmpeg bereit: {loc}"));
                 } else {
-                    ui.label(
-                        RichText::new("✗ FFmpeg nicht gefunden. Nutze den aktuellen Screencraft-Installer oder:")
-                            .color(STATUS_ERR),
+                    draw_status_row(
+                        ui,
+                        false,
+                        "FFmpeg nicht gefunden. Nutze den aktuellen Screencraft-Installer oder:",
                     );
                     ui.monospace("winget install Gyan.FFmpeg");
                 }
@@ -2770,18 +2679,17 @@ impl ScreencraftApp {
                     let mic_label = self
                         .selected_mic_name()
                         .unwrap_or_else(|| "Standard-Mikrofon".to_string());
-                    ui.label(
-                        RichText::new(format!("✓ Mikrofon aktiv (WASAPI/CPAL): {mic_label}"))
-                            .color(STATUS_OK),
+                    draw_status_row(
+                        ui,
+                        true,
+                        &format!("Mikrofon aktiv (WASAPI/CPAL): {mic_label}"),
                     );
                 } else {
                     let err_txt = self
                         .audio_monitor
                         .mic_error()
                         .unwrap_or("Kein Mikrofonzugriff");
-                    ui.label(
-                        RichText::new(format!("✗ Mikrofon-Problem: {err_txt}")).color(STATUS_ERR),
-                    );
+                    draw_status_row(ui, false, &format!("Mikrofon-Problem: {err_txt}"));
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -3028,7 +2936,7 @@ impl ScreencraftApp {
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.label(
-                    RichText::new("Screencraft v0.2.0")
+                    RichText::new("Screencraft v0.2.1")
                         .size(18.0)
                         .strong()
                         .color(ACCENT_BLUE),
@@ -3767,10 +3675,292 @@ impl eframe::App for ScreencraftApp {
     }
 }
 
+fn split_device_name(raw: &str) -> (&str, Option<&str>) {
+    let trimmed = raw.trim();
+    if let Some(open_idx) = trimmed.find(" (") {
+        let primary = trimmed[..open_idx].trim();
+        let rest = trimmed[open_idx + 2..].trim();
+        let subtitle = rest.strip_suffix(')').unwrap_or(rest).trim();
+        if !primary.is_empty() && !subtitle.is_empty() {
+            return (primary, Some(subtitle));
+        }
+    }
+    (trimmed, None)
+}
+
+fn draw_popup_section_header(ui: &mut egui::Ui, text: &str) {
+    ui.horizontal(|ui| {
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(text)
+                .size(10.5)
+                .strong()
+                .color(Color32::from_rgb(132, 144, 162)),
+        );
+    });
+}
+
+fn draw_popup_divider(ui: &mut egui::Ui) {
+    ui.add_space(3.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().line_segment(
+        [
+            egui::pos2(rect.left() + 4.0, rect.center().y),
+            egui::pos2(rect.right() - 4.0, rect.center().y),
+        ],
+        Stroke::new(1.0_f32, Color32::from_rgb(54, 62, 76)),
+    );
+    ui.add_space(3.0);
+}
+
+fn draw_popup_volume_card(
+    ui: &mut egui::Ui,
+    is_mic: bool,
+    enabled: bool,
+    volume_pct: &mut u32,
+    live_level: f32,
+    accent: Color32,
+) {
+    Frame::default()
+        .fill(Color32::from_rgb(24, 29, 36))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(50, 58, 70)))
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(Margin::symmetric(10, 9))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (ir, _) = ui.allocate_exact_size(Vec2::new(22.0, 20.0), Sense::hover());
+                let icon_col = if enabled { accent } else { ICON_DIM };
+                if is_mic {
+                    draw_mic_icon(ui.painter(), ir.center(), icon_col);
+                } else {
+                    draw_speaker_icon(ui.painter(), ir.center(), icon_col);
+                }
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(if is_mic {
+                        "Mikrofon-Lautstärke"
+                    } else {
+                        "Lautsprecher-Pegel"
+                    })
+                    .size(12.5)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    Frame::default()
+                        .fill(Color32::from_rgb(40, 48, 60))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(7, 2))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!("{}%", *volume_pct))
+                                    .size(11.5)
+                                    .strong()
+                                    .color(if enabled { Color32::WHITE } else { TEXT_MUTED }),
+                            );
+                        });
+                });
+            });
+
+            ui.add_space(6.0);
+            ui.scope(|ui| {
+                ui.spacing_mut().slider_width = (ui.available_width() - 4.0).max(160.0);
+                ui.visuals_mut().selection.bg_fill = accent;
+                ui.add(egui::Slider::new(volume_pct, 0..=200).show_value(false));
+            });
+
+            ui.add_space(5.0);
+            let bar_w = ui.available_width();
+            let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 4.0), Sense::hover());
+            ui.painter().rect_filled(
+                bar_rect,
+                CornerRadius::same(2),
+                Color32::from_rgb(38, 44, 54),
+            );
+            let scaled = if enabled {
+                (live_level * (*volume_pct as f32 / 100.0)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let fill_w = bar_rect.width() * scaled;
+            if fill_w > 1.0 {
+                let fill_col = if scaled > 0.85 { REC_RED } else { accent };
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_rect.height())),
+                    CornerRadius::same(2),
+                    fill_col,
+                );
+            }
+        });
+}
+
+fn draw_popup_device_row(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    title: &str,
+    subtitle: Option<&str>,
+    selected: bool,
+    accent: Color32,
+) -> bool {
+    let row_id = ui.make_persistent_id(id_salt);
+    let mut prepared = Frame::default()
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(10, 7))
+        .begin(ui);
+
+    {
+        let ui = &mut prepared.content_ui;
+        ui.set_min_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let (chk_rect, _) = ui.allocate_exact_size(Vec2::new(16.0, 18.0), Sense::hover());
+            if selected {
+                draw_checkmark_icon(ui.painter(), chk_rect.center(), 10.5, accent);
+            }
+
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.5;
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(title)
+                            .size(13.0)
+                            .strong()
+                            .color(if selected { Color32::WHITE } else { TEXT_PRIMARY }),
+                    )
+                    .selectable(false)
+                    .wrap(),
+                );
+                if let Some(sub) = subtitle {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(sub)
+                                .size(11.0)
+                                .color(if selected {
+                                    Color32::from_rgb(192, 204, 222)
+                                } else {
+                                    TEXT_MUTED
+                                }),
+                        )
+                        .selectable(false)
+                        .wrap(),
+                    );
+                }
+            });
+        });
+    }
+
+    let resp = prepared.allocate_space(ui);
+    let interact = ui.interact(resp.rect, row_id, Sense::click());
+    if interact.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    if selected {
+        prepared.frame.fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 36);
+        prepared.frame.stroke = Stroke::new(
+            1.0_f32,
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 120),
+        );
+    } else if interact.hovered() {
+        prepared.frame.fill = Color32::from_rgb(47, 55, 68);
+    }
+
+    prepared.paint(ui);
+
+    if selected {
+        let pill = egui::Rect::from_min_max(
+            egui::pos2(resp.rect.left() + 2.0, resp.rect.top() + 6.0),
+            egui::pos2(resp.rect.left() + 5.0, resp.rect.bottom() - 6.0),
+        );
+        ui.painter().rect_filled(pill, CornerRadius::same(2), accent);
+    }
+
+    interact.clicked()
+}
+
+fn draw_popup_action_row(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    is_mute: bool,
+    label: &str,
+    selected: bool,
+    accent: Color32,
+) -> bool {
+    let row_id = ui.make_persistent_id(id_salt);
+    let mut prepared = Frame::default()
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(10, 6))
+        .begin(ui);
+
+    {
+        let ui = &mut prepared.content_ui;
+        ui.set_min_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let (icon_rect, _) = ui.allocate_exact_size(Vec2::new(16.0, 16.0), Sense::hover());
+            let icon_col = if selected {
+                accent
+            } else {
+                TEXT_MUTED
+            };
+            if is_mute {
+                draw_mute_circle_icon(ui.painter(), icon_rect.center(), icon_col);
+            } else {
+                draw_sliders_icon(ui.painter(), icon_rect.center(), icon_col);
+            }
+            ui.add(
+                egui::Label::new(
+                    RichText::new(label)
+                        .size(12.5)
+                        .color(if selected { Color32::WHITE } else { TEXT_PRIMARY }),
+                )
+                .selectable(false),
+            );
+        });
+    }
+
+    let resp = prepared.allocate_space(ui);
+    let interact = ui.interact(resp.rect, row_id, Sense::click());
+    if interact.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    if selected {
+        prepared.frame.fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 36);
+        prepared.frame.stroke = Stroke::new(
+            1.0_f32,
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 120),
+        );
+    } else if interact.hovered() {
+        prepared.frame.fill = Color32::from_rgb(47, 55, 68);
+    }
+
+    prepared.paint(ui);
+    interact.clicked()
+}
+
+fn draw_status_row(ui: &mut egui::Ui, ok: bool, text: &str) {
+    let col = if ok { STATUS_OK } else { STATUS_ERR };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let (ir, _) = ui.allocate_exact_size(Vec2::new(14.0, 14.0), Sense::hover());
+        if ok {
+            draw_checkmark_icon(ui.painter(), ir.center(), 10.0, col);
+        } else {
+            draw_cross_icon(ui.painter(), ir.center(), 10.0, col);
+        }
+        ui.label(RichText::new(text).color(col));
+    });
+}
+
 fn apply_dark_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = BG_WINDOW;
-    visuals.window_fill = BG_CARD;
+    visuals.window_fill = Color32::from_rgb(33, 39, 48);
+    visuals.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(66, 76, 92));
+    visuals.window_corner_radius = CornerRadius::same(8);
+    visuals.menu_corner_radius = CornerRadius::same(8);
     visuals.extreme_bg_color = Color32::from_rgb(22, 25, 30);
     visuals.widgets.noninteractive.bg_fill = BG_CARD;
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
