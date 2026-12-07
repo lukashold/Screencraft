@@ -4,7 +4,7 @@
 ;   ISCC.exe /DMyArch=arm64 /DMyExePath=..\target\aarch64-pc-windows-msvc\release\screencraft.exe /DMyFfmpegPath=..\vendor\ffmpeg.exe installer\screencraft.iss
 
 #define MyAppName "Screencraft"
-#define MyAppVersion "0.2.3"
+#define MyAppVersion "0.2.4"
 #define MyAppPublisher "lukashold"
 #define MyAppURL "https://github.com/lukashold/Screencraft"
 #define MyAppExeName "screencraft.exe"
@@ -43,7 +43,7 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 UninstallDisplayIcon={app}\{#MyAppExeName}
-VersionInfoVersion=0.2.3.0
+VersionInfoVersion=0.2.4.0
 VersionInfoCompany={#MyAppPublisher}
 VersionInfoDescription={#MyAppName} Installer
 VersionInfoProductName={#MyAppName}

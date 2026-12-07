@@ -6,11 +6,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OverlayEvent {
-    ToggleRecord,
+    StartRecord,
+    StopRecord,
     TogglePause,
     Screenshot,
     CloseRegion,
-    MoveRegion { x: i32, y: i32 },
+    UpdateRegion { x: i32, y: i32, width: i32, height: i32 },
 }
 
 #[derive(Clone)]
@@ -87,7 +88,6 @@ mod imp {
     const SW_HIDE: i32 = 0;
     const SW_SHOWNOACTIVATE: i32 = 4;
     const SWP_NOACTIVATE: u32 = 0x0010;
-    const SWP_NOSIZE: u32 = 0x0001;
     const HWND_TOPMOST: Hwnd = (-1isize) as Hwnd;
 
     const WM_DESTROY: u32 = 0x0002;
@@ -111,29 +111,46 @@ mod imp {
     const DT_END_ELLIPSIS: u32 = 0x8000;
 
     const IDC_ARROW: *const u16 = 32512 as *const u16;
-    const IDC_HAND: *const u16 = 32649 as *const u16;
+    const IDC_SIZENWSE: *const u16 = 32642 as *const u16;
+    const IDC_SIZENESW: *const u16 = 32643 as *const u16;
+    const IDC_SIZEWE: *const u16 = 32644 as *const u16;
+    const IDC_SIZENS: *const u16 = 32645 as *const u16;
     const IDC_SIZEALL: *const u16 = 32646 as *const u16;
+    const IDC_HAND: *const u16 = 32649 as *const u16;
 
     // ColorRef = 0x00BBGGRR
     const TRANSPARENT_KEY: u32 = 0x0001_0101;
     const BANDICAM_RED: u32 = 0x0028_2CE2; // RGB(226, 44, 40)
-    const BANDICAM_RED_DARK: u32 = 0x001C_1CB8; // RGB(184, 28, 28)
+    const BANDICAM_RED_ACTIVE: u32 = 0x0024_24A8; // RGB(168, 36, 36)
+    const STOP_RED: u32 = 0x0034_3CC8; // RGB(200, 60, 52)
     const BANDICAM_BLUE: u32 = 0x00F2_9155; // RGB(85, 145, 242)
     const PAUSE_AMBER: u32 = 0x0028_A0EB; // RGB(235, 160, 40)
     const HEADER_BG: u32 = 0x002E_2621; // RGB(33, 38, 46)
-    const BTN_BG: u32 = 0x0044_3B34; // RGB(52, 59, 68)
-    const BTN_CLOSE_BG: u32 = 0x003D_352F; // RGB(47, 53, 61)
+    const HEADER_TOP_LINE: u32 = 0x0052_463D; // RGB(61, 70, 82)
+    const BTN_BG: u32 = 0x0046_3D35; // RGB(53, 61, 70)
+    const BTN_DISABLED_BG: u32 = 0x0037_302A; // RGB(42, 48, 55)
+    const BTN_CLOSE_BG: u32 = 0x003F_362F; // RGB(47, 54, 63)
     const WHITE_TEXT: u32 = 0x00FF_FFFF;
-    const MUTED_TEXT: u32 = 0x00C8_C0B8;
+    const MUTED_TEXT: u32 = 0x00C6_BEB4;
+    const DIM_TEXT: u32 = 0x0082_7970;
+    const HANDLE_WHITE: u32 = 0x00F2_ECE6;
     const TRANSPARENT_BK: i32 = 1;
 
-    const HEADER_H: i32 = 30;
-    const BTN_REC_W: i32 = 74;
-    const BTN_PAUSE_W: i32 = 32;
+    /// Höhere, angenehm bedienbare Kopfleiste oben am Aufnahmebereich
+    const HEADER_H: i32 = 40;
+    const BORDER_THICK: i32 = 4;
+    const RESIZE_GRIP: i32 = 9;
+    const CORNER_GRIP: i32 = 14;
+    const MIN_REGION_W: i32 = 340;
+    const MIN_REGION_H: i32 = 120;
+
+    const BTN_REC_W: i32 = 62;
+    const BTN_PAUSE_W: i32 = 52;
+    const BTN_STOP_W: i32 = 58;
     const BTN_SHOT_W: i32 = 44;
     const BTN_CLOSE_W: i32 = 28;
-    const BTN_GAP: i32 = 4;
-    const BTN_PAD_Y: i32 = 4;
+    const BTN_GAP: i32 = 5;
+    const BTN_PAD_Y: i32 = 6;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -290,12 +307,28 @@ mod imp {
         show_header: bool,
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum DragMode {
+        None,
+        Move,
+        ResizeLeft,
+        ResizeRight,
+        ResizeTop,
+        ResizeBottom,
+        ResizeTopLeft,
+        ResizeTopRight,
+        ResizeBottomLeft,
+        ResizeBottomRight,
+    }
+
     struct DragState {
-        active: bool,
+        mode: DragMode,
         start_cursor_x: i32,
         start_cursor_y: i32,
         start_win_x: i32,
         start_win_y: i32,
+        start_win_w: i32,
+        start_win_h: i32,
     }
 
     static OVERLAY_INFO: AtomicU64 = AtomicU64::new(0);
@@ -319,11 +352,13 @@ mod imp {
     fn drag_slot() -> &'static Mutex<DragState> {
         DRAG.get_or_init(|| {
             Mutex::new(DragState {
-                active: false,
+                mode: DragMode::None,
                 start_cursor_x: 0,
                 start_cursor_y: 0,
                 start_win_x: 0,
                 start_win_y: 0,
+                start_win_w: 0,
+                start_win_h: 0,
             })
         })
     }
@@ -339,7 +374,7 @@ mod imp {
         }
     }
 
-    fn update_snapshot_region(x: i32, y: i32) {
+    fn update_snapshot_region(x: i32, y: i32, width: i32, height: i32) {
         let Some(bridge) = bridge_slot().lock().ok().and_then(|g| g.clone()) else {
             return;
         };
@@ -347,8 +382,12 @@ mod imp {
             if let Some(ref mut snap) = *snap_guard {
                 let (bx, by, bw, bh) = snap.target_bounds;
                 if let CaptureMode::ScreenRegion(ref mut reg) = snap.record_config.capture_mode {
-                    let max_x = bw.saturating_sub(reg.width);
-                    let max_y = bh.saturating_sub(reg.height);
+                    let clamped_w = (width.max(64) as u32).min(bw);
+                    let clamped_h = (height.max(64) as u32).min(bh);
+                    let max_x = bw.saturating_sub(clamped_w);
+                    let max_y = bh.saturating_sub(clamped_h);
+                    reg.width = clamped_w;
+                    reg.height = clamped_h;
                     reg.x = (x - bx).max(0).min(max_x as i32) as u32;
                     reg.y = (y - by).max(0).min(max_y as i32) as u32;
                 }
@@ -356,8 +395,7 @@ mod imp {
         };
     }
 
-    /// Führt REC / STOP / Pause / Foto direkt aus, wenn das Hauptfenster minimiert ist
-    /// (da eframe::update unter Windows im minimierten Zustand pausiert).
+    /// Führt REC / STOP / Pause / Foto direkt aus, wenn das Hauptfenster minimiert ist.
     fn handle_button_click(hwnd: Hwnd, ev: OverlayEvent) {
         let bridge_opt = bridge_slot().lock().ok().and_then(|g| g.clone());
         let ui_asleep = bridge_opt
@@ -377,7 +415,48 @@ mod imp {
 
         let hwnd_addr = hwnd as usize;
         match ev {
-            OverlayEvent::ToggleRecord => {
+            OverlayEvent::StartRecord => {
+                thread::spawn(move || {
+                    let already_rec = bridge
+                        .session
+                        .lock()
+                        .map(|g| g.is_some())
+                        .unwrap_or(false);
+                    if already_rec {
+                        return;
+                    }
+                    if let Some(snap) = bridge.snapshot.lock().ok().and_then(|g| g.clone()) {
+                        match start_recording(snap.record_config) {
+                            Ok(session) => {
+                                if let Ok(mut g) = bridge.session.lock() {
+                                    *g = Some(session);
+                                }
+                                let packed = OVERLAY_INFO.load(Ordering::Relaxed);
+                                let cap_w = ((packed >> 16) & 0xFFFF) as i32;
+                                let cap_h = (packed & 0xFFFF) as i32;
+                                OVERLAY_INFO.store(
+                                    pack_info(cap_w, cap_h, true, false, true),
+                                    Ordering::Relaxed,
+                                );
+                                unsafe {
+                                    InvalidateRect(hwnd_addr as Hwnd, ptr::null(), 1);
+                                }
+                            }
+                            Err(err) => {
+                                if let Ok(mut st) = bridge.pending_status.lock() {
+                                    *st = Some((err, true, None));
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(guard) = egui_ctx_slot().lock() {
+                        if let Some(ref ctx) = *guard {
+                            ctx.request_repaint();
+                        }
+                    }
+                });
+            }
+            OverlayEvent::StopRecord => {
                 thread::spawn(move || {
                     let existing = bridge.session.lock().ok().and_then(|mut g| g.take());
                     if let Some(session) = existing {
@@ -406,31 +485,6 @@ mod imp {
                                     ));
                                 }
                                 Err(err) => {
-                                    *st = Some((err, true, None));
-                                }
-                            }
-                        }
-                    } else if let Some(snap) =
-                        bridge.snapshot.lock().ok().and_then(|g| g.clone())
-                    {
-                        match start_recording(snap.record_config) {
-                            Ok(session) => {
-                                if let Ok(mut g) = bridge.session.lock() {
-                                    *g = Some(session);
-                                }
-                                let packed = OVERLAY_INFO.load(Ordering::Relaxed);
-                                let cap_w = ((packed >> 16) & 0xFFFF) as i32;
-                                let cap_h = (packed & 0xFFFF) as i32;
-                                OVERLAY_INFO.store(
-                                    pack_info(cap_w, cap_h, true, false, true),
-                                    Ordering::Relaxed,
-                                );
-                                unsafe {
-                                    InvalidateRect(hwnd_addr as Hwnd, ptr::null(), 1);
-                                }
-                            }
-                            Err(err) => {
-                                if let Ok(mut st) = bridge.pending_status.lock() {
                                     *st = Some((err, true, None));
                                 }
                             }
@@ -508,7 +562,7 @@ mod imp {
                     push_event(OverlayEvent::CloseRegion);
                 }
             }
-            OverlayEvent::MoveRegion { .. } => {}
+            OverlayEvent::UpdateRegion { .. } => {}
         }
     }
 
@@ -529,16 +583,17 @@ mod imp {
 
     struct HeaderButtons {
         rec: Rect,
-        pause: Option<Rect>,
+        pause: Rect,
+        stop: Rect,
         shot: Rect,
         close: Rect,
     }
 
-    fn compute_header_buttons(win_w: i32, is_rec: bool) -> HeaderButtons {
-        let top = BTN_PAD_Y;
+    fn compute_header_buttons(win_w: i32) -> HeaderButtons {
+        let top = BTN_PAD_Y + 2;
         let bottom = HEADER_H - BTN_PAD_Y;
 
-        let close_r = win_w - 6;
+        let close_r = win_w - 8;
         let close = Rect {
             left: close_r - BTN_CLOSE_W,
             top,
@@ -554,19 +609,23 @@ mod imp {
             bottom,
         };
 
-        let (pause, rec_r) = if is_rec {
-            let pr = shot.left - BTN_GAP;
-            let p = Rect {
-                left: pr - BTN_PAUSE_W,
-                top,
-                right: pr,
-                bottom,
-            };
-            (Some(p), p.left - BTN_GAP)
-        } else {
-            (None, shot.left - BTN_GAP)
+        let stop_r = shot.left - BTN_GAP;
+        let stop = Rect {
+            left: stop_r - BTN_STOP_W,
+            top,
+            right: stop_r,
+            bottom,
         };
 
+        let pause_r = stop.left - BTN_GAP;
+        let pause = Rect {
+            left: pause_r - BTN_PAUSE_W,
+            top,
+            right: pause_r,
+            bottom,
+        };
+
+        let rec_r = pause.left - BTN_GAP;
         let rec = Rect {
             left: rec_r - BTN_REC_W,
             top,
@@ -577,8 +636,62 @@ mod imp {
         HeaderButtons {
             rec,
             pause,
+            stop,
             shot,
             close,
+        }
+    }
+
+    /// Bestimmt für einen Client-Punkt `(x, y)`, ob ein Rand/Eck-Resize-Griff getroffen wurde.
+    fn hit_resize_mode(x: i32, y: i32, w: i32, h: i32) -> DragMode {
+        let on_left = x >= 0 && x < RESIZE_GRIP;
+        let on_right = x >= w - RESIZE_GRIP && x <= w;
+        let on_top = y >= 0 && y < 6;
+        let on_bottom = y >= h - RESIZE_GRIP && y <= h;
+
+        let near_left = x >= 0 && x < CORNER_GRIP;
+        let near_right = x >= w - CORNER_GRIP && x <= w;
+        let near_top = y >= 0 && y < CORNER_GRIP;
+        let near_bottom = y >= h - CORNER_GRIP && y <= h;
+
+        // Ecken zuerst (Diagonal-Pfeile ⤡ / ⤢)
+        if near_bottom && near_right {
+            return DragMode::ResizeBottomRight;
+        }
+        if near_bottom && near_left {
+            return DragMode::ResizeBottomLeft;
+        }
+        if near_top && near_left && (on_top || on_left) {
+            return DragMode::ResizeTopLeft;
+        }
+        if near_top && near_right && (on_top || on_right) {
+            return DragMode::ResizeTopRight;
+        }
+
+        // Kanten (↔ / ↕)
+        if on_bottom {
+            return DragMode::ResizeBottom;
+        }
+        if on_left && y >= HEADER_H - 4 {
+            return DragMode::ResizeLeft;
+        }
+        if on_right && y >= HEADER_H - 4 {
+            return DragMode::ResizeRight;
+        }
+        if on_top {
+            return DragMode::ResizeTop;
+        }
+        DragMode::None
+    }
+
+    fn cursor_for_mode(mode: DragMode) -> *const u16 {
+        match mode {
+            DragMode::ResizeLeft | DragMode::ResizeRight => IDC_SIZEWE,
+            DragMode::ResizeTop | DragMode::ResizeBottom => IDC_SIZENS,
+            DragMode::ResizeTopLeft | DragMode::ResizeBottomRight => IDC_SIZENWSE,
+            DragMode::ResizeTopRight | DragMode::ResizeBottomLeft => IDC_SIZENESW,
+            DragMode::Move => IDC_SIZEALL,
+            DragMode::None => IDC_ARROW,
         }
     }
 
@@ -610,6 +723,7 @@ mod imp {
             WM_MOUSEACTIVATE => MA_NOACTIVATE,
             WM_NCHITTEST => {
                 let packed = OVERLAY_INFO.load(Ordering::Relaxed);
+                let is_rec = (packed & (1 << 63)) != 0;
                 let show_header = (packed & (1 << 62)) != 0;
                 if !show_header {
                     return HTTRANSPARENT;
@@ -619,40 +733,123 @@ mod imp {
                     y: ((l_param >> 16) & 0xFFFF) as i16 as i32,
                 };
                 ScreenToClient(hwnd, &mut pt);
+                let mut rc = Rect {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                GetClientRect(hwnd, &mut rc);
+
                 if pt.y >= 0 && pt.y < HEADER_H {
-                    HTCLIENT
-                } else {
-                    HTTRANSPARENT
+                    return HTCLIENT;
                 }
+                if !is_rec && hit_resize_mode(pt.x, pt.y, rc.right, rc.bottom) != DragMode::None {
+                    return HTCLIENT;
+                }
+                HTTRANSPARENT
             }
             WM_MOUSEMOVE => {
                 let packed = OVERLAY_INFO.load(Ordering::Relaxed);
                 let is_rec = (packed & (1 << 63)) != 0;
                 let show_header = (packed & (1 << 62)) != 0;
+                let is_paused = (packed & (1 << 61)) != 0;
 
-                if let Ok(d) = drag_slot().lock() {
-                    if d.active {
-                        let mut cur = Point { x: 0, y: 0 };
-                        GetCursorPos(&mut cur);
-                        let nx = d.start_win_x + (cur.x - d.start_cursor_x);
-                        let ny = (d.start_win_y + (cur.y - d.start_cursor_y)).max(0);
-                        SetWindowPos(
-                            hwnd,
-                            HWND_TOPMOST,
-                            nx,
-                            ny,
-                            0,
-                            0,
-                            SWP_NOACTIVATE | SWP_NOSIZE,
-                        );
-                        update_snapshot_region(nx, ny + HEADER_H);
-                        push_event(OverlayEvent::MoveRegion {
-                            x: nx,
-                            y: ny + HEADER_H,
-                        });
-                        SetCursor(LoadCursorW(ptr::null_mut(), IDC_SIZEALL));
-                        return 0;
+                let active_drag = drag_slot().lock().ok().and_then(|d| {
+                    if d.mode != DragMode::None {
+                        Some((
+                            d.mode,
+                            d.start_cursor_x,
+                            d.start_cursor_y,
+                            d.start_win_x,
+                            d.start_win_y,
+                            d.start_win_w,
+                            d.start_win_h,
+                        ))
+                    } else {
+                        None
                     }
+                });
+
+                if let Some((mode, scx, scy, swx, swy, sww, swh)) = active_drag {
+                    let mut cur = Point { x: 0, y: 0 };
+                    GetCursorPos(&mut cur);
+                    let dx = cur.x - scx;
+                    let dy = cur.y - scy;
+
+                    let mut nx = swx;
+                    let mut ny = swy;
+                    let mut nw = sww;
+                    let mut nh = swh; // Gesamthöhe inkl. HEADER_H
+                    let min_wh = MIN_REGION_H + HEADER_H;
+
+                    match mode {
+                        DragMode::Move => {
+                            nx = swx + dx;
+                            ny = (swy + dy).max(0);
+                        }
+                        DragMode::ResizeRight => {
+                            nw = (sww + dx).max(MIN_REGION_W);
+                        }
+                        DragMode::ResizeBottom => {
+                            nh = (swh + dy).max(min_wh);
+                        }
+                        DragMode::ResizeLeft => {
+                            let max_dx = sww - MIN_REGION_W;
+                            let clamped_dx = dx.min(max_dx);
+                            nx = swx + clamped_dx;
+                            nw = sww - clamped_dx;
+                        }
+                        DragMode::ResizeTop => {
+                            let max_dy = swh - min_wh;
+                            let clamped_dy = dy.min(max_dy).max(-swy);
+                            ny = swy + clamped_dy;
+                            nh = swh - clamped_dy;
+                        }
+                        DragMode::ResizeBottomRight => {
+                            nw = (sww + dx).max(MIN_REGION_W);
+                            nh = (swh + dy).max(min_wh);
+                        }
+                        DragMode::ResizeBottomLeft => {
+                            let clamped_dx = dx.min(sww - MIN_REGION_W);
+                            nx = swx + clamped_dx;
+                            nw = sww - clamped_dx;
+                            nh = (swh + dy).max(min_wh);
+                        }
+                        DragMode::ResizeTopRight => {
+                            nw = (sww + dx).max(MIN_REGION_W);
+                            let clamped_dy = dy.min(swh - min_wh).max(-swy);
+                            ny = swy + clamped_dy;
+                            nh = swh - clamped_dy;
+                        }
+                        DragMode::ResizeTopLeft => {
+                            let clamped_dx = dx.min(sww - MIN_REGION_W);
+                            nx = swx + clamped_dx;
+                            nw = sww - clamped_dx;
+                            let clamped_dy = dy.min(swh - min_wh).max(-swy);
+                            ny = swy + clamped_dy;
+                            nh = swh - clamped_dy;
+                        }
+                        DragMode::None => {}
+                    }
+
+                    let cap_w = nw.max(MIN_REGION_W);
+                    let cap_h = (nh - HEADER_H).max(MIN_REGION_H);
+                    OVERLAY_INFO.store(
+                        pack_info(cap_w, cap_h, is_rec, is_paused, show_header),
+                        Ordering::Relaxed,
+                    );
+                    SetWindowPos(hwnd, HWND_TOPMOST, nx, ny, nw, nh, SWP_NOACTIVATE);
+                    InvalidateRect(hwnd, ptr::null(), 1);
+                    update_snapshot_region(nx, ny + HEADER_H, cap_w, cap_h);
+                    push_event(OverlayEvent::UpdateRegion {
+                        x: nx,
+                        y: ny + HEADER_H,
+                        width: cap_w,
+                        height: cap_h,
+                    });
+                    SetCursor(LoadCursorW(ptr::null_mut(), cursor_for_mode(mode)));
+                    return 0;
                 }
 
                 if show_header {
@@ -665,15 +862,24 @@ mod imp {
                         bottom: 0,
                     };
                     GetClientRect(hwnd, &mut rc);
-                    let btns = compute_header_buttons(rc.right, is_rec);
+                    let btns = compute_header_buttons(rc.right);
                     let on_btn = btns.rec.contains(cx, cy)
+                        || btns.pause.contains(cx, cy)
+                        || btns.stop.contains(cx, cy)
                         || btns.shot.contains(cx, cy)
-                        || btns.close.contains(cx, cy)
-                        || btns.pause.is_some_and(|p| p.contains(cx, cy));
+                        || btns.close.contains(cx, cy);
+
                     let cursor = if on_btn {
                         IDC_HAND
-                    } else if cy >= 0 && cy < HEADER_H && !is_rec {
-                        IDC_SIZEALL
+                    } else if !is_rec {
+                        let rmode = hit_resize_mode(cx, cy, rc.right, rc.bottom);
+                        if rmode != DragMode::None {
+                            cursor_for_mode(rmode)
+                        } else if cy >= 0 && cy < HEADER_H {
+                            IDC_SIZEALL
+                        } else {
+                            IDC_ARROW
+                        }
                     } else {
                         IDC_ARROW
                     };
@@ -697,41 +903,75 @@ mod imp {
                     bottom: 0,
                 };
                 GetClientRect(hwnd, &mut rc);
-                let btns = compute_header_buttons(rc.right, is_rec);
+                let btns = compute_header_buttons(rc.right);
 
                 if btns.rec.contains(cx, cy) {
-                    handle_button_click(hwnd, OverlayEvent::ToggleRecord);
-                } else if btns.pause.is_some_and(|p| p.contains(cx, cy)) {
-                    handle_button_click(hwnd, OverlayEvent::TogglePause);
-                } else if btns.shot.contains(cx, cy) {
-                    handle_button_click(hwnd, OverlayEvent::Screenshot);
-                } else if btns.close.contains(cx, cy) {
-                    handle_button_click(hwnd, OverlayEvent::CloseRegion);
-                } else if cy >= 0 && cy < HEADER_H && !is_rec {
-                    let mut cur = Point { x: 0, y: 0 };
-                    let mut wr = Rect {
-                        left: 0,
-                        top: 0,
-                        right: 0,
-                        bottom: 0,
-                    };
-                    GetCursorPos(&mut cur);
-                    GetWindowRect(hwnd, &mut wr);
-                    if let Ok(mut d) = drag_slot().lock() {
-                        d.active = true;
-                        d.start_cursor_x = cur.x;
-                        d.start_cursor_y = cur.y;
-                        d.start_win_x = wr.left;
-                        d.start_win_y = wr.top;
+                    if !is_rec {
+                        handle_button_click(hwnd, OverlayEvent::StartRecord);
                     }
-                    SetCapture(hwnd);
+                    return 0;
+                }
+                if btns.pause.contains(cx, cy) {
+                    if is_rec {
+                        handle_button_click(hwnd, OverlayEvent::TogglePause);
+                    }
+                    return 0;
+                }
+                if btns.stop.contains(cx, cy) {
+                    if is_rec {
+                        handle_button_click(hwnd, OverlayEvent::StopRecord);
+                    }
+                    return 0;
+                }
+                if btns.shot.contains(cx, cy) {
+                    handle_button_click(hwnd, OverlayEvent::Screenshot);
+                    return 0;
+                }
+                if btns.close.contains(cx, cy) {
+                    if !is_rec {
+                        handle_button_click(hwnd, OverlayEvent::CloseRegion);
+                    }
+                    return 0;
+                }
+
+                if !is_rec {
+                    let rmode = hit_resize_mode(cx, cy, rc.right, rc.bottom);
+                    let mode = if rmode != DragMode::None {
+                        rmode
+                    } else if cy >= 0 && cy < HEADER_H {
+                        DragMode::Move
+                    } else {
+                        DragMode::None
+                    };
+                    if mode != DragMode::None {
+                        let mut cur = Point { x: 0, y: 0 };
+                        let mut wr = Rect {
+                            left: 0,
+                            top: 0,
+                            right: 0,
+                            bottom: 0,
+                        };
+                        GetCursorPos(&mut cur);
+                        GetWindowRect(hwnd, &mut wr);
+                        if let Ok(mut d) = drag_slot().lock() {
+                            d.mode = mode;
+                            d.start_cursor_x = cur.x;
+                            d.start_cursor_y = cur.y;
+                            d.start_win_x = wr.left;
+                            d.start_win_y = wr.top;
+                            d.start_win_w = wr.right - wr.left;
+                            d.start_win_h = wr.bottom - wr.top;
+                        }
+                        SetCursor(LoadCursorW(ptr::null_mut(), cursor_for_mode(mode)));
+                        SetCapture(hwnd);
+                    }
                 }
                 0
             }
             WM_LBUTTONUP => {
                 let was_dragging = if let Ok(mut d) = drag_slot().lock() {
-                    let prev = d.active;
-                    d.active = false;
+                    let prev = d.mode != DragMode::None;
+                    d.mode = DragMode::None;
                     prev
                 } else {
                     false
@@ -775,9 +1015,20 @@ mod imp {
                     FillRect(hdc, &hdr, hdr_brush);
                     DeleteObject(hdr_brush);
 
+                    // Dezente obere Akzentlinie
+                    let top_line = Rect {
+                        left: rc.left,
+                        top: rc.top,
+                        right: rc.right,
+                        bottom: rc.top + 2,
+                    };
+                    let tl_brush = CreateSolidBrush(if is_rec { BANDICAM_RED } else { HEADER_TOP_LINE });
+                    FillRect(hdc, &top_line, tl_brush);
+                    DeleteObject(tl_brush);
+
                     let face: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
                     let font = CreateFontW(
-                        -13,
+                        -14,
                         0,
                         0,
                         0,
@@ -798,22 +1049,22 @@ mod imp {
                         ptr::null_mut()
                     };
 
-                    let btns = compute_header_buttons(rc.right, is_rec);
+                    let btns = compute_header_buttons(rc.right);
 
                     SetBkMode(hdc, TRANSPARENT_BK);
                     SetTextColor(hdc, if is_rec { WHITE_TEXT } else { MUTED_TEXT });
                     let label = if is_rec && is_paused {
-                        format!("{cap_w}×{cap_h}  •  PAUSIERT")
+                        format!("{cap_w} × {cap_h}  •  PAUSIERT")
                     } else if is_rec {
-                        format!("{cap_w}×{cap_h}  •  AUFNAHME")
+                        format!("{cap_w} × {cap_h}  •  AUFNAHME")
                     } else {
-                        format!("{cap_w}×{cap_h}  •  Ziehen")
+                        format!("{cap_w} × {cap_h}  •  Ziehen")
                     };
                     let wide: Vec<u16> = label.encode_utf16().collect();
                     let mut label_rc = Rect {
-                        left: 10,
-                        top: 0,
-                        right: (btns.rec.left - 6).max(12),
+                        left: 12,
+                        top: 2,
+                        right: (btns.rec.left - 8).max(14),
                         bottom: HEADER_H,
                     };
                     if label_rc.right > label_rc.left + 16 {
@@ -826,17 +1077,40 @@ mod imp {
                         );
                     }
 
-                    if is_rec {
-                        draw_button(hdc, btns.rec, BANDICAM_RED_DARK, WHITE_TEXT, "STOP");
+                    // 1) REC Button (immer sichtbar)
+                    let (rec_bg, rec_fg) = if is_rec {
+                        (BANDICAM_RED_ACTIVE, MUTED_TEXT)
                     } else {
-                        draw_button(hdc, btns.rec, BANDICAM_RED, WHITE_TEXT, "REC");
-                    }
-                    if let Some(p_rect) = btns.pause {
-                        let p_bg = if is_paused { PAUSE_AMBER } else { BTN_BG };
-                        draw_button(hdc, p_rect, p_bg, WHITE_TEXT, "||");
-                    }
+                        (BANDICAM_RED, WHITE_TEXT)
+                    };
+                    draw_button(hdc, btns.rec, rec_bg, rec_fg, "REC");
+
+                    // 2) PAUSE Button (immer sichtbar)
+                    let (p_bg, p_fg, p_txt) = if is_rec && is_paused {
+                        (PAUSE_AMBER, WHITE_TEXT, "Weiter")
+                    } else if is_rec {
+                        (BTN_BG, WHITE_TEXT, "Pause")
+                    } else {
+                        (BTN_DISABLED_BG, DIM_TEXT, "Pause")
+                    };
+                    draw_button(hdc, btns.pause, p_bg, p_fg, p_txt);
+
+                    // 3) STOP Button (immer sichtbar)
+                    let (st_bg, st_fg) = if is_rec {
+                        (STOP_RED, WHITE_TEXT)
+                    } else {
+                        (BTN_DISABLED_BG, DIM_TEXT)
+                    };
+                    draw_button(hdc, btns.stop, st_bg, st_fg, "STOP");
+
+                    // 4) Foto & X
                     draw_button(hdc, btns.shot, BTN_BG, WHITE_TEXT, "Foto");
-                    draw_button(hdc, btns.close, BTN_CLOSE_BG, WHITE_TEXT, "X");
+                    let (cl_bg, cl_fg) = if is_rec {
+                        (BTN_DISABLED_BG, DIM_TEXT)
+                    } else {
+                        (BTN_CLOSE_BG, WHITE_TEXT)
+                    };
+                    draw_button(hdc, btns.close, cl_bg, cl_fg, "X");
 
                     if !font.is_null() {
                         SelectObject(hdc, old_font);
@@ -844,7 +1118,7 @@ mod imp {
                     }
                 }
 
-                let border = 3;
+                let border = if show_header { BORDER_THICK } else { 3 };
                 let frame_col = if is_rec || !show_header {
                     BANDICAM_RED
                 } else {
@@ -880,6 +1154,27 @@ mod imp {
                 FillRect(hdc, &left, frame_brush);
                 FillRect(hdc, &right, frame_brush);
                 DeleteObject(frame_brush);
+
+                // Sichtbare Eck- & Kanten-Griffe (zum Kleiner-/Größerziehen im Leerlauf)
+                if show_header && !is_rec {
+                    let grip_brush = CreateSolidBrush(HANDLE_WHITE);
+                    let g = 8;
+                    let mid_x = (rc.left + rc.right) / 2;
+                    let mid_y = (border_top + rc.bottom) / 2;
+                    let handles = [
+                        // Unten-Links & Unten-Rechts
+                        Rect { left: rc.left, top: rc.bottom - g, right: rc.left + g, bottom: rc.bottom },
+                        Rect { left: rc.right - g, top: rc.bottom - g, right: rc.right, bottom: rc.bottom },
+                        // Kanten-Mitte (Links, Rechts, Unten)
+                        Rect { left: rc.left, top: mid_y - 12, right: rc.left + 6, bottom: mid_y + 12 },
+                        Rect { left: rc.right - 6, top: mid_y - 12, right: rc.right, bottom: mid_y + 12 },
+                        Rect { left: mid_x - 14, top: rc.bottom - 6, right: mid_x + 14, bottom: rc.bottom },
+                    ];
+                    for h in handles {
+                        FillRect(hdc, &h, grip_brush);
+                    }
+                    DeleteObject(grip_brush);
+                }
 
                 EndPaint(hwnd, &ps);
                 0
@@ -972,15 +1267,20 @@ mod imp {
                             .ok()
                             .map(|g| (g.target, g.recording, g.paused, g.show_header));
                         if let Some((Some((x, y, w, h)), rec, paused, hdr)) = snap {
+                            let eff_w = if hdr { w.max(MIN_REGION_W) } else { w };
+                            let eff_h = if hdr { h.max(MIN_REGION_H) } else { h };
                             OVERLAY_INFO.store(
-                                pack_info(w, h, rec, paused, hdr),
+                                pack_info(eff_w, eff_h, rec, paused, hdr),
                                 Ordering::Relaxed,
                             );
                             let wy = if hdr { (y - HEADER_H).max(0) } else { y };
-                            let wh = if hdr { h + HEADER_H } else { h };
-                            let dragging = drag_slot().lock().map(|d| d.active).unwrap_or(false);
+                            let wh = if hdr { eff_h + HEADER_H } else { eff_h };
+                            let dragging = drag_slot()
+                                .lock()
+                                .map(|d| d.mode != DragMode::None)
+                                .unwrap_or(false);
                             if !dragging {
-                                SetWindowPos(hwnd, HWND_TOPMOST, x, wy, w, wh, SWP_NOACTIVATE);
+                                SetWindowPos(hwnd, HWND_TOPMOST, x, wy, eff_w, wh, SWP_NOACTIVATE);
                             }
                             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                             InvalidateRect(hwnd, ptr::null(), 1);

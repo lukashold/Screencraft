@@ -515,7 +515,16 @@ impl ScreencraftApp {
 
         for ev in self.border_overlay.drain_events() {
             match ev {
-                OverlayEvent::ToggleRecord => self.toggle_recording(),
+                OverlayEvent::StartRecord => {
+                    if !self.is_recording() {
+                        self.toggle_recording();
+                    }
+                }
+                OverlayEvent::StopRecord => {
+                    if self.is_recording() {
+                        self.toggle_recording();
+                    }
+                }
                 OverlayEvent::TogglePause => self.toggle_session_pause(),
                 OverlayEvent::Screenshot => self.capture_screenshot(),
                 OverlayEvent::CloseRegion => {
@@ -524,11 +533,20 @@ impl ScreencraftApp {
                         self.set_status("Zurück im Vollbildmodus.", false);
                     }
                 }
-                OverlayEvent::MoveRegion { x, y } => {
+                OverlayEvent::UpdateRegion {
+                    x,
+                    y,
+                    width,
+                    height,
+                } => {
                     if !self.is_recording() {
                         let (bx, by, bw, bh) = self.target_bounds();
-                        let max_x = bw.saturating_sub(self.region.width);
-                        let max_y = bh.saturating_sub(self.region.height);
+                        let new_w = (width.max(64) as u32).min(bw);
+                        let new_h = (height.max(64) as u32).min(bh);
+                        let max_x = bw.saturating_sub(new_w);
+                        let max_y = bh.saturating_sub(new_h);
+                        self.region.width = new_w;
+                        self.region.height = new_h;
                         self.region.x = (x - bx).max(0).min(max_x as i32) as u32;
                         self.region.y = (y - by).max(0).min(max_y as i32) as u32;
                         if matches!(self.capture_mode, CaptureMode::ScreenRegion(_)) {
@@ -3077,7 +3095,7 @@ impl ScreencraftApp {
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.label(
-                    RichText::new("Screencraft v0.2.3")
+                    RichText::new("Screencraft v0.2.4")
                         .size(18.0)
                         .strong()
                         .color(ACCENT_BLUE),
