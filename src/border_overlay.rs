@@ -353,7 +353,7 @@ mod imp {
                     reg.y = (y - by).max(0).min(max_y as i32) as u32;
                 }
             }
-        }
+        };
     }
 
     /// Führt REC / STOP / Pause / Foto direkt aus, wenn das Hauptfenster minimiert ist
