@@ -1,6 +1,6 @@
 [package]
 name = "screencraft"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 description = "Schlanker Open-Source Screen-Recorder in Rust mit HEVC/H.265 & AV1 Kompression"
 license = "MIT"

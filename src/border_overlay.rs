@@ -1,8 +1,69 @@
+use crate::recorder::{RecordConfig, RecordingSession, ShotFormat};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayEvent {
+    ToggleRecord,
+    TogglePause,
+    Screenshot,
+    CloseRegion,
+    MoveRegion { x: i32, y: i32 },
+}
+
+#[derive(Clone)]
+pub struct OverlaySnapshot {
+    pub record_config: RecordConfig,
+    pub shot_format: ShotFormat,
+    pub target_bounds: (i32, i32, u32, u32),
+}
+
+pub struct OverlayBridge {
+    pub session: Mutex<Option<RecordingSession>>,
+    pub snapshot: Mutex<Option<OverlaySnapshot>>,
+    pub pending_status: Mutex<Option<(String, bool, Option<PathBuf>)>>,
+    pub last_ui_tick_ms: AtomicU64,
+}
+
+impl OverlayBridge {
+    pub fn new() -> Self {
+        Self {
+            session: Mutex::new(None),
+            snapshot: Mutex::new(None),
+            pending_status: Mutex::new(None),
+            last_ui_tick_ms: AtomicU64::new(now_epoch_ms()),
+        }
+    }
+
+    pub fn heartbeat(&self) {
+        self.last_ui_tick_ms
+            .store(now_epoch_ms(), Ordering::Relaxed);
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn is_ui_asleep(&self) -> bool {
+        now_epoch_ms().saturating_sub(self.last_ui_tick_ms.load(Ordering::Relaxed)) > 350
+    }
+}
+
+pub fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 #[cfg(target_os = "windows")]
 mod imp {
+    use super::{OverlayBridge, OverlayEvent};
+    use crate::recorder::{start_recording, take_screenshot_area, CaptureMode, RegionRect};
+    use eframe::egui;
     use std::ffi::c_void;
     use std::ptr;
-    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::thread::{self, JoinHandle};
 
     type Hwnd = *mut c_void;
@@ -16,7 +77,6 @@ mod imp {
 
     const WS_POPUP: u32 = 0x8000_0000;
     const WS_EX_TOPMOST: u32 = 0x0000_0008;
-    const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
     const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
     const WS_EX_LAYERED: u32 = 0x0008_0000;
     const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
@@ -27,27 +87,67 @@ mod imp {
     const SW_HIDE: i32 = 0;
     const SW_SHOWNOACTIVATE: i32 = 4;
     const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_NOSIZE: u32 = 0x0001;
     const HWND_TOPMOST: Hwnd = (-1isize) as Hwnd;
 
     const WM_DESTROY: u32 = 0x0002;
     const WM_PAINT: u32 = 0x000F;
     const WM_CLOSE: u32 = 0x0010;
     const WM_ERASEBKGND: u32 = 0x0014;
+    const WM_MOUSEACTIVATE: u32 = 0x0021;
+    const WM_NCHITTEST: u32 = 0x0084;
+    const WM_MOUSEMOVE: u32 = 0x0200;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+    const WM_LBUTTONUP: u32 = 0x0202;
     const WM_USER_UPDATE: u32 = 0x0401;
+
+    const MA_NOACTIVATE: Lresult = 3;
+    const HTTRANSPARENT: Lresult = -1;
+    const HTCLIENT: Lresult = 1;
+
+    const DT_CENTER: u32 = 0x0001;
+    const DT_VCENTER: u32 = 0x0004;
+    const DT_SINGLELINE: u32 = 0x0020;
+    const DT_END_ELLIPSIS: u32 = 0x8000;
+
+    const IDC_ARROW: *const u16 = 32512 as *const u16;
+    const IDC_HAND: *const u16 = 32649 as *const u16;
+    const IDC_SIZEALL: *const u16 = 32646 as *const u16;
 
     // ColorRef = 0x00BBGGRR
     const TRANSPARENT_KEY: u32 = 0x0001_0101;
-    const BANDICAM_RED: u32 = 0x0024_26E4; // RGB(228, 38, 36)
-    const BANDICAM_BLUE: u32 = 0x00A6_744C; // RGB(76, 116, 166)
-    const HEADER_BG: u32 = 0x002D_2520; // RGB(32, 37, 45)
-    const HEADER_H: i32 = 24;
+    const BANDICAM_RED: u32 = 0x0028_2CE2; // RGB(226, 44, 40)
+    const BANDICAM_RED_DARK: u32 = 0x001C_1CB8; // RGB(184, 28, 28)
+    const BANDICAM_BLUE: u32 = 0x00F2_9155; // RGB(85, 145, 242)
+    const PAUSE_AMBER: u32 = 0x0028_A0EB; // RGB(235, 160, 40)
+    const HEADER_BG: u32 = 0x002E_2621; // RGB(33, 38, 46)
+    const BTN_BG: u32 = 0x0044_3B34; // RGB(52, 59, 68)
+    const BTN_CLOSE_BG: u32 = 0x003D_352F; // RGB(47, 53, 61)
+    const WHITE_TEXT: u32 = 0x00FF_FFFF;
+    const MUTED_TEXT: u32 = 0x00C8_C0B8;
+    const TRANSPARENT_BK: i32 = 1;
+
+    const HEADER_H: i32 = 30;
+    const BTN_REC_W: i32 = 74;
+    const BTN_PAUSE_W: i32 = 32;
+    const BTN_SHOT_W: i32 = 44;
+    const BTN_CLOSE_W: i32 = 28;
+    const BTN_GAP: i32 = 4;
+    const BTN_PAD_Y: i32 = 4;
 
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct Rect {
         left: i32,
         top: i32,
         right: i32,
         bottom: i32,
+    }
+
+    impl Rect {
+        fn contains(&self, x: i32, y: i32) -> bool {
+            x >= self.left && x < self.right && y >= self.top && y < self.bottom
+        }
     }
 
     #[repr(C)]
@@ -127,11 +227,30 @@ mod imp {
         fn ShowWindow(hwnd: Hwnd, n_cmd_show: i32) -> i32;
         fn InvalidateRect(hwnd: Hwnd, lp_rect: *const Rect, b_erase: i32) -> i32;
         fn GetClientRect(hwnd: Hwnd, lp_rect: *mut Rect) -> i32;
+        fn GetWindowRect(hwnd: Hwnd, lp_rect: *mut Rect) -> i32;
+        fn GetCursorPos(lp_point: *mut Point) -> i32;
+        fn ScreenToClient(hwnd: Hwnd, lp_point: *mut Point) -> i32;
+        fn SetCapture(hwnd: Hwnd) -> Hwnd;
+        fn ReleaseCapture() -> i32;
+        fn LoadCursorW(h_instance: Hinstance, lp_cursor_name: *const u16) -> *mut c_void;
+        fn SetCursor(h_cursor: *mut c_void) -> *mut c_void;
         fn BeginPaint(hwnd: Hwnd, lp_paint: *mut PaintStruct) -> Hdc;
         fn EndPaint(hwnd: Hwnd, lp_paint: *const PaintStruct) -> i32;
         fn FillRect(hdc: Hdc, lprc: *const Rect, hbr: Hbrush) -> i32;
+        fn DrawTextW(
+            hdc: Hdc,
+            lpch_text: *const u16,
+            cch_text: i32,
+            lprc: *mut Rect,
+            format: u32,
+        ) -> i32;
         fn DefWindowProcW(hwnd: Hwnd, msg: u32, w_param: Wparam, l_param: Lparam) -> Lresult;
-        fn GetMessageW(lp_msg: *mut Msg, hwnd: Hwnd, w_msg_filter_min: u32, w_msg_filter_max: u32) -> i32;
+        fn GetMessageW(
+            lp_msg: *mut Msg,
+            hwnd: Hwnd,
+            w_msg_filter_min: u32,
+            w_msg_filter_max: u32,
+        ) -> i32;
         fn TranslateMessage(lp_msg: *const Msg) -> i32;
         fn DispatchMessageW(lp_msg: *const Msg) -> Lresult;
         fn PostMessageW(hwnd: Hwnd, msg: u32, w_param: Wparam, l_param: Lparam) -> i32;
@@ -141,25 +260,260 @@ mod imp {
     #[link(name = "gdi32")]
     extern "system" {
         fn CreateSolidBrush(color: u32) -> Hbrush;
+        fn CreateFontW(
+            c_height: i32,
+            c_width: i32,
+            c_escapement: i32,
+            c_orientation: i32,
+            c_weight: i32,
+            b_italic: u32,
+            b_underline: u32,
+            b_strike_out: u32,
+            i_char_set: u32,
+            i_out_precision: u32,
+            i_clip_precision: u32,
+            i_quality: u32,
+            i_pitch_and_family: u32,
+            psz_face_name: *const u16,
+        ) -> Hgdio;
+        fn SelectObject(hdc: Hdc, h: Hgdio) -> Hgdio;
         fn DeleteObject(ho: Hgdio) -> i32;
         fn SetBkMode(hdc: Hdc, mode: i32) -> i32;
         fn SetTextColor(hdc: Hdc, color: u32) -> u32;
-        fn TextOutW(hdc: Hdc, x: i32, y: i32, lp_string: *const u16, c: i32) -> i32;
     }
-
-    const TRANSPARENT_BK: i32 = 1;
-    const WHITE_TEXT: u32 = 0x00FF_FFFF;
 
     struct SharedState {
         hwnd: usize,
         target: Option<(i32, i32, i32, i32)>,
         recording: bool,
+        paused: bool,
         show_header: bool,
     }
 
-    static OVERLAY_INFO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    // Packs: bit 63 = recording, bit 62 = show_header, bits 31..16 = width, bits 15..0 = height
-    fn pack_info(w: i32, h: i32, recording: bool, show_header: bool) -> u64 {
+    struct DragState {
+        active: bool,
+        start_cursor_x: i32,
+        start_cursor_y: i32,
+        start_win_x: i32,
+        start_win_y: i32,
+    }
+
+    static OVERLAY_INFO: AtomicU64 = AtomicU64::new(0);
+    static EVENTS: OnceLock<Mutex<Vec<OverlayEvent>>> = OnceLock::new();
+    static EGUI_CTX: OnceLock<Mutex<Option<egui::Context>>> = OnceLock::new();
+    static BRIDGE_SLOT: OnceLock<Mutex<Option<Arc<OverlayBridge>>>> = OnceLock::new();
+    static DRAG: OnceLock<Mutex<DragState>> = OnceLock::new();
+
+    fn events_queue() -> &'static Mutex<Vec<OverlayEvent>> {
+        EVENTS.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    fn egui_ctx_slot() -> &'static Mutex<Option<egui::Context>> {
+        EGUI_CTX.get_or_init(|| Mutex::new(None))
+    }
+
+    fn bridge_slot() -> &'static Mutex<Option<Arc<OverlayBridge>>> {
+        BRIDGE_SLOT.get_or_init(|| Mutex::new(None))
+    }
+
+    fn drag_slot() -> &'static Mutex<DragState> {
+        DRAG.get_or_init(|| {
+            Mutex::new(DragState {
+                active: false,
+                start_cursor_x: 0,
+                start_cursor_y: 0,
+                start_win_x: 0,
+                start_win_y: 0,
+            })
+        })
+    }
+
+    fn push_event(ev: OverlayEvent) {
+        if let Ok(mut q) = events_queue().lock() {
+            q.push(ev);
+        }
+        if let Ok(guard) = egui_ctx_slot().lock() {
+            if let Some(ref ctx) = *guard {
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn update_snapshot_region(x: i32, y: i32) {
+        let Some(bridge) = bridge_slot().lock().ok().and_then(|g| g.clone()) else {
+            return;
+        };
+        if let Ok(mut snap_guard) = bridge.snapshot.lock() {
+            if let Some(ref mut snap) = *snap_guard {
+                let (bx, by, bw, bh) = snap.target_bounds;
+                if let CaptureMode::ScreenRegion(ref mut reg) = snap.record_config.capture_mode {
+                    let max_x = bw.saturating_sub(reg.width);
+                    let max_y = bh.saturating_sub(reg.height);
+                    reg.x = (x - bx).max(0).min(max_x as i32) as u32;
+                    reg.y = (y - by).max(0).min(max_y as i32) as u32;
+                }
+            }
+        }
+    }
+
+    /// Führt REC / STOP / Pause / Foto direkt aus, wenn das Hauptfenster minimiert ist
+    /// (da eframe::update unter Windows im minimierten Zustand pausiert).
+    fn handle_button_click(hwnd: Hwnd, ev: OverlayEvent) {
+        let bridge_opt = bridge_slot().lock().ok().and_then(|g| g.clone());
+        let ui_asleep = bridge_opt
+            .as_ref()
+            .map(|b| b.is_ui_asleep())
+            .unwrap_or(false);
+
+        if !ui_asleep {
+            push_event(ev);
+            return;
+        }
+
+        let Some(bridge) = bridge_opt else {
+            push_event(ev);
+            return;
+        };
+
+        let hwnd_addr = hwnd as usize;
+        match ev {
+            OverlayEvent::ToggleRecord => {
+                thread::spawn(move || {
+                    let existing = bridge.session.lock().ok().and_then(|mut g| g.take());
+                    if let Some(session) = existing {
+                        let res = session.stop();
+                        let packed = OVERLAY_INFO.load(Ordering::Relaxed);
+                        let cap_w = ((packed >> 16) & 0xFFFF) as i32;
+                        let cap_h = (packed & 0xFFFF) as i32;
+                        OVERLAY_INFO.store(
+                            pack_info(cap_w, cap_h, false, false, true),
+                            Ordering::Relaxed,
+                        );
+                        unsafe {
+                            InvalidateRect(hwnd_addr as Hwnd, ptr::null(), 1);
+                        }
+                        if let Ok(mut st) = bridge.pending_status.lock() {
+                            match res {
+                                Ok(path) => {
+                                    let name = path
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("Aufnahme");
+                                    *st = Some((
+                                        format!("Aufnahme gespeichert: {name}"),
+                                        false,
+                                        Some(path),
+                                    ));
+                                }
+                                Err(err) => {
+                                    *st = Some((err, true, None));
+                                }
+                            }
+                        }
+                    } else if let Some(snap) =
+                        bridge.snapshot.lock().ok().and_then(|g| g.clone())
+                    {
+                        match start_recording(snap.record_config) {
+                            Ok(session) => {
+                                if let Ok(mut g) = bridge.session.lock() {
+                                    *g = Some(session);
+                                }
+                                let packed = OVERLAY_INFO.load(Ordering::Relaxed);
+                                let cap_w = ((packed >> 16) & 0xFFFF) as i32;
+                                let cap_h = (packed & 0xFFFF) as i32;
+                                OVERLAY_INFO.store(
+                                    pack_info(cap_w, cap_h, true, false, true),
+                                    Ordering::Relaxed,
+                                );
+                                unsafe {
+                                    InvalidateRect(hwnd_addr as Hwnd, ptr::null(), 1);
+                                }
+                            }
+                            Err(err) => {
+                                if let Ok(mut st) = bridge.pending_status.lock() {
+                                    *st = Some((err, true, None));
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(guard) = egui_ctx_slot().lock() {
+                        if let Some(ref ctx) = *guard {
+                            ctx.request_repaint();
+                        }
+                    }
+                });
+            }
+            OverlayEvent::TogglePause => {
+                if let Ok(mut g) = bridge.session.lock() {
+                    if let Some(ref mut s) = *g {
+                        s.toggle_pause();
+                        let paused = s.is_paused();
+                        let packed = OVERLAY_INFO.load(Ordering::Relaxed);
+                        let cap_w = ((packed >> 16) & 0xFFFF) as i32;
+                        let cap_h = (packed & 0xFFFF) as i32;
+                        OVERLAY_INFO.store(
+                            pack_info(cap_w, cap_h, true, paused, true),
+                            Ordering::Relaxed,
+                        );
+                        unsafe {
+                            InvalidateRect(hwnd, ptr::null(), 1);
+                        }
+                    }
+                }
+            }
+            OverlayEvent::Screenshot => {
+                thread::spawn(move || {
+                    if let Some(snap) = bridge.snapshot.lock().ok().and_then(|g| g.clone()) {
+                        let reg: Option<RegionRect> = match snap.record_config.capture_mode {
+                            CaptureMode::ScreenRegion(r) => Some(r),
+                            _ => None,
+                        };
+                        let res = take_screenshot_area(
+                            snap.record_config.monitor_target,
+                            &snap.record_config.output_dir,
+                            snap.shot_format,
+                            reg,
+                        );
+                        if let Ok(mut st) = bridge.pending_status.lock() {
+                            match res {
+                                Ok(path) => {
+                                    let name = path
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("Screenshot");
+                                    *st = Some((
+                                        format!("Screenshot gespeichert: {name}"),
+                                        false,
+                                        Some(path),
+                                    ));
+                                }
+                                Err(err) => {
+                                    *st = Some((err, true, None));
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+            OverlayEvent::CloseRegion => {
+                let is_rec = bridge
+                    .session
+                    .lock()
+                    .map(|g| g.is_some())
+                    .unwrap_or(false);
+                if !is_rec {
+                    unsafe {
+                        ShowWindow(hwnd, SW_HIDE);
+                    }
+                    push_event(OverlayEvent::CloseRegion);
+                }
+            }
+            OverlayEvent::MoveRegion { .. } => {}
+        }
+    }
+
+    // Packs: bit 63 = recording, bit 62 = show_header, bit 61 = paused, bits 31..16 = width, bits 15..0 = height
+    fn pack_info(w: i32, h: i32, recording: bool, paused: bool, show_header: bool) -> u64 {
         let mut v = ((w.clamp(0, 65535) as u64) << 16) | (h.clamp(0, 65535) as u64);
         if recording {
             v |= 1 << 63;
@@ -167,7 +521,82 @@ mod imp {
         if show_header {
             v |= 1 << 62;
         }
+        if paused {
+            v |= 1 << 61;
+        }
         v
+    }
+
+    struct HeaderButtons {
+        rec: Rect,
+        pause: Option<Rect>,
+        shot: Rect,
+        close: Rect,
+    }
+
+    fn compute_header_buttons(win_w: i32, is_rec: bool) -> HeaderButtons {
+        let top = BTN_PAD_Y;
+        let bottom = HEADER_H - BTN_PAD_Y;
+
+        let close_r = win_w - 6;
+        let close = Rect {
+            left: close_r - BTN_CLOSE_W,
+            top,
+            right: close_r,
+            bottom,
+        };
+
+        let shot_r = close.left - BTN_GAP;
+        let shot = Rect {
+            left: shot_r - BTN_SHOT_W,
+            top,
+            right: shot_r,
+            bottom,
+        };
+
+        let (pause, rec_r) = if is_rec {
+            let pr = shot.left - BTN_GAP;
+            let p = Rect {
+                left: pr - BTN_PAUSE_W,
+                top,
+                right: pr,
+                bottom,
+            };
+            (Some(p), p.left - BTN_GAP)
+        } else {
+            (None, shot.left - BTN_GAP)
+        };
+
+        let rec = Rect {
+            left: rec_r - BTN_REC_W,
+            top,
+            right: rec_r,
+            bottom,
+        };
+
+        HeaderButtons {
+            rec,
+            pause,
+            shot,
+            close,
+        }
+    }
+
+    unsafe fn draw_button(hdc: Hdc, mut r: Rect, bg: u32, fg: u32, text: &str) {
+        let br = CreateSolidBrush(bg);
+        FillRect(hdc, &r, br);
+        DeleteObject(br);
+
+        SetBkMode(hdc, TRANSPARENT_BK);
+        SetTextColor(hdc, fg);
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        DrawTextW(
+            hdc,
+            wide.as_ptr(),
+            wide.len() as i32,
+            &mut r,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
     }
 
     unsafe extern "system" fn wnd_proc(
@@ -178,6 +607,140 @@ mod imp {
     ) -> Lresult {
         match msg {
             WM_ERASEBKGND => 1,
+            WM_MOUSEACTIVATE => MA_NOACTIVATE,
+            WM_NCHITTEST => {
+                let packed = OVERLAY_INFO.load(Ordering::Relaxed);
+                let show_header = (packed & (1 << 62)) != 0;
+                if !show_header {
+                    return HTTRANSPARENT;
+                }
+                let mut pt = Point {
+                    x: (l_param & 0xFFFF) as i16 as i32,
+                    y: ((l_param >> 16) & 0xFFFF) as i16 as i32,
+                };
+                ScreenToClient(hwnd, &mut pt);
+                if pt.y >= 0 && pt.y < HEADER_H {
+                    HTCLIENT
+                } else {
+                    HTTRANSPARENT
+                }
+            }
+            WM_MOUSEMOVE => {
+                let packed = OVERLAY_INFO.load(Ordering::Relaxed);
+                let is_rec = (packed & (1 << 63)) != 0;
+                let show_header = (packed & (1 << 62)) != 0;
+
+                if let Ok(d) = drag_slot().lock() {
+                    if d.active {
+                        let mut cur = Point { x: 0, y: 0 };
+                        GetCursorPos(&mut cur);
+                        let nx = d.start_win_x + (cur.x - d.start_cursor_x);
+                        let ny = (d.start_win_y + (cur.y - d.start_cursor_y)).max(0);
+                        SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            nx,
+                            ny,
+                            0,
+                            0,
+                            SWP_NOACTIVATE | SWP_NOSIZE,
+                        );
+                        update_snapshot_region(nx, ny + HEADER_H);
+                        push_event(OverlayEvent::MoveRegion {
+                            x: nx,
+                            y: ny + HEADER_H,
+                        });
+                        SetCursor(LoadCursorW(ptr::null_mut(), IDC_SIZEALL));
+                        return 0;
+                    }
+                }
+
+                if show_header {
+                    let cx = (l_param & 0xFFFF) as i16 as i32;
+                    let cy = ((l_param >> 16) & 0xFFFF) as i16 as i32;
+                    let mut rc = Rect {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
+                    GetClientRect(hwnd, &mut rc);
+                    let btns = compute_header_buttons(rc.right, is_rec);
+                    let on_btn = btns.rec.contains(cx, cy)
+                        || btns.shot.contains(cx, cy)
+                        || btns.close.contains(cx, cy)
+                        || btns.pause.is_some_and(|p| p.contains(cx, cy));
+                    let cursor = if on_btn {
+                        IDC_HAND
+                    } else if cy >= 0 && cy < HEADER_H && !is_rec {
+                        IDC_SIZEALL
+                    } else {
+                        IDC_ARROW
+                    };
+                    SetCursor(LoadCursorW(ptr::null_mut(), cursor));
+                }
+                0
+            }
+            WM_LBUTTONDOWN => {
+                let packed = OVERLAY_INFO.load(Ordering::Relaxed);
+                let is_rec = (packed & (1 << 63)) != 0;
+                let show_header = (packed & (1 << 62)) != 0;
+                if !show_header {
+                    return 0;
+                }
+                let cx = (l_param & 0xFFFF) as i16 as i32;
+                let cy = ((l_param >> 16) & 0xFFFF) as i16 as i32;
+                let mut rc = Rect {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                GetClientRect(hwnd, &mut rc);
+                let btns = compute_header_buttons(rc.right, is_rec);
+
+                if btns.rec.contains(cx, cy) {
+                    handle_button_click(hwnd, OverlayEvent::ToggleRecord);
+                } else if btns.pause.is_some_and(|p| p.contains(cx, cy)) {
+                    handle_button_click(hwnd, OverlayEvent::TogglePause);
+                } else if btns.shot.contains(cx, cy) {
+                    handle_button_click(hwnd, OverlayEvent::Screenshot);
+                } else if btns.close.contains(cx, cy) {
+                    handle_button_click(hwnd, OverlayEvent::CloseRegion);
+                } else if cy >= 0 && cy < HEADER_H && !is_rec {
+                    let mut cur = Point { x: 0, y: 0 };
+                    let mut wr = Rect {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
+                    GetCursorPos(&mut cur);
+                    GetWindowRect(hwnd, &mut wr);
+                    if let Ok(mut d) = drag_slot().lock() {
+                        d.active = true;
+                        d.start_cursor_x = cur.x;
+                        d.start_cursor_y = cur.y;
+                        d.start_win_x = wr.left;
+                        d.start_win_y = wr.top;
+                    }
+                    SetCapture(hwnd);
+                }
+                0
+            }
+            WM_LBUTTONUP => {
+                let was_dragging = if let Ok(mut d) = drag_slot().lock() {
+                    let prev = d.active;
+                    d.active = false;
+                    prev
+                } else {
+                    false
+                };
+                if was_dragging {
+                    ReleaseCapture();
+                }
+                0
+            }
             WM_PAINT => {
                 let mut ps: PaintStruct = std::mem::zeroed();
                 let hdc = BeginPaint(hwnd, &mut ps);
@@ -193,9 +756,10 @@ mod imp {
                 FillRect(hdc, &rc, bg_brush);
                 DeleteObject(bg_brush);
 
-                let packed = OVERLAY_INFO.load(std::sync::atomic::Ordering::Relaxed);
+                let packed = OVERLAY_INFO.load(Ordering::Relaxed);
                 let is_rec = (packed & (1 << 63)) != 0;
                 let show_header = (packed & (1 << 62)) != 0;
+                let is_paused = (packed & (1 << 61)) != 0;
                 let cap_w = ((packed >> 16) & 0xFFFF) as i32;
                 let cap_h = (packed & 0xFFFF) as i32;
 
@@ -211,17 +775,73 @@ mod imp {
                     FillRect(hdc, &hdr, hdr_brush);
                     DeleteObject(hdr_brush);
 
-                    SetBkMode(hdc, TRANSPARENT_BK);
-                    SetTextColor(hdc, WHITE_TEXT);
-                    let label = format!("  {cap_w}x{cap_h}");
-                    let wide: Vec<u16> = label.encode_utf16().collect();
-                    TextOutW(hdc, 8, 4, wide.as_ptr(), wide.len() as i32);
+                    let face: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+                    let font = CreateFontW(
+                        -13,
+                        0,
+                        0,
+                        0,
+                        600,
+                        0,
+                        0,
+                        0,
+                        1,
+                        0,
+                        0,
+                        5,
+                        0,
+                        face.as_ptr(),
+                    );
+                    let old_font = if !font.is_null() {
+                        SelectObject(hdc, font)
+                    } else {
+                        ptr::null_mut()
+                    };
 
-                    let right_txt = if is_rec { "● REC  " } else { "REC  " };
-                    let rwide: Vec<u16> = right_txt.encode_utf16().collect();
-                    SetTextColor(hdc, if is_rec { BANDICAM_RED } else { WHITE_TEXT });
-                    let rx = (rc.right - 68).max(110);
-                    TextOutW(hdc, rx, 4, rwide.as_ptr(), rwide.len() as i32);
+                    let btns = compute_header_buttons(rc.right, is_rec);
+
+                    SetBkMode(hdc, TRANSPARENT_BK);
+                    SetTextColor(hdc, if is_rec { WHITE_TEXT } else { MUTED_TEXT });
+                    let label = if is_rec && is_paused {
+                        format!("{cap_w}×{cap_h}  •  PAUSIERT")
+                    } else if is_rec {
+                        format!("{cap_w}×{cap_h}  •  AUFNAHME")
+                    } else {
+                        format!("{cap_w}×{cap_h}  •  Ziehen")
+                    };
+                    let wide: Vec<u16> = label.encode_utf16().collect();
+                    let mut label_rc = Rect {
+                        left: 10,
+                        top: 0,
+                        right: (btns.rec.left - 6).max(12),
+                        bottom: HEADER_H,
+                    };
+                    if label_rc.right > label_rc.left + 16 {
+                        DrawTextW(
+                            hdc,
+                            wide.as_ptr(),
+                            wide.len() as i32,
+                            &mut label_rc,
+                            DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                        );
+                    }
+
+                    if is_rec {
+                        draw_button(hdc, btns.rec, BANDICAM_RED_DARK, WHITE_TEXT, "STOP");
+                    } else {
+                        draw_button(hdc, btns.rec, BANDICAM_RED, WHITE_TEXT, "REC");
+                    }
+                    if let Some(p_rect) = btns.pause {
+                        let p_bg = if is_paused { PAUSE_AMBER } else { BTN_BG };
+                        draw_button(hdc, p_rect, p_bg, WHITE_TEXT, "||");
+                    }
+                    draw_button(hdc, btns.shot, BTN_BG, WHITE_TEXT, "Foto");
+                    draw_button(hdc, btns.close, BTN_CLOSE_BG, WHITE_TEXT, "X");
+
+                    if !font.is_null() {
+                        SelectObject(hdc, old_font);
+                        DeleteObject(font);
+                    }
                 }
 
                 let border = 3;
@@ -274,16 +894,20 @@ mod imp {
 
     pub struct BorderOverlay {
         state: Arc<Mutex<SharedState>>,
-        last_key: (Option<(i32, i32, i32, i32)>, bool, bool),
+        last_key: (Option<(i32, i32, i32, i32)>, bool, bool, bool),
         worker: Option<JoinHandle<()>>,
     }
 
     impl BorderOverlay {
-        pub fn new() -> Self {
+        pub fn new(bridge: Arc<OverlayBridge>) -> Self {
+            if let Ok(mut slot) = bridge_slot().lock() {
+                *slot = Some(bridge);
+            }
             let state = Arc::new(Mutex::new(SharedState {
                 hwnd: 0,
                 target: None,
                 recording: false,
+                paused: false,
                 show_header: false,
             }));
             let state_clone = Arc::clone(&state);
@@ -298,18 +922,15 @@ mod imp {
                     cb_wnd_extra: 0,
                     h_instance,
                     h_icon: ptr::null_mut(),
-                    h_cursor: ptr::null_mut(),
+                    h_cursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
                     hbr_background: ptr::null_mut(),
                     lpsz_menu_name: ptr::null(),
                     lpsz_class_name: class_name.as_ptr(),
                 };
                 RegisterClassW(&wc);
 
-                let ex_style = WS_EX_TOPMOST
-                    | WS_EX_TRANSPARENT
-                    | WS_EX_TOOLWINDOW
-                    | WS_EX_LAYERED
-                    | WS_EX_NOACTIVATE;
+                let ex_style =
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE;
 
                 let hwnd = CreateWindowExW(
                     ex_style,
@@ -330,7 +951,6 @@ mod imp {
                 }
 
                 SetLayeredWindowAttributes(hwnd, TRANSPARENT_KEY, 0, LWA_COLORKEY);
-                // Sorgt dafür, dass der rote Rahmen sichtbar ist, aber nicht mit im Video landet
                 let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
 
                 {
@@ -350,15 +970,18 @@ mod imp {
                         let snap = state_clone
                             .lock()
                             .ok()
-                            .map(|g| (g.target, g.recording, g.show_header));
-                        if let Some((Some((x, y, w, h)), rec, hdr)) = snap {
+                            .map(|g| (g.target, g.recording, g.paused, g.show_header));
+                        if let Some((Some((x, y, w, h)), rec, paused, hdr)) = snap {
                             OVERLAY_INFO.store(
-                                pack_info(w, h, rec, hdr),
-                                std::sync::atomic::Ordering::Relaxed,
+                                pack_info(w, h, rec, paused, hdr),
+                                Ordering::Relaxed,
                             );
                             let wy = if hdr { (y - HEADER_H).max(0) } else { y };
                             let wh = if hdr { h + HEADER_H } else { h };
-                            SetWindowPos(hwnd, HWND_TOPMOST, x, wy, w, wh, SWP_NOACTIVATE);
+                            let dragging = drag_slot().lock().map(|d| d.active).unwrap_or(false);
+                            if !dragging {
+                                SetWindowPos(hwnd, HWND_TOPMOST, x, wy, w, wh, SWP_NOACTIVATE);
+                            }
                             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                             InvalidateRect(hwnd, ptr::null(), 1);
                         } else {
@@ -373,8 +996,24 @@ mod imp {
 
             Self {
                 state,
-                last_key: (None, false, false),
+                last_key: (None, false, false, false),
                 worker: Some(worker),
+            }
+        }
+
+        pub fn set_egui_ctx(&self, ctx: egui::Context) {
+            if let Ok(mut slot) = egui_ctx_slot().lock() {
+                if slot.is_none() {
+                    *slot = Some(ctx);
+                }
+            }
+        }
+
+        pub fn drain_events(&self) -> Vec<OverlayEvent> {
+            if let Ok(mut q) = events_queue().lock() {
+                std::mem::take(&mut *q)
+            } else {
+                Vec::new()
             }
         }
 
@@ -382,9 +1021,10 @@ mod imp {
             &mut self,
             rect: Option<(i32, i32, i32, i32)>,
             recording: bool,
+            paused: bool,
             show_header: bool,
         ) {
-            let key = (rect, recording, show_header);
+            let key = (rect, recording, paused, show_header);
             if self.last_key == key {
                 return;
             }
@@ -392,6 +1032,7 @@ mod imp {
             if let Ok(mut guard) = self.state.lock() {
                 guard.target = rect;
                 guard.recording = recording;
+                guard.paused = paused;
                 guard.show_header = show_header;
                 if guard.hwnd != 0 {
                     unsafe {
@@ -420,15 +1061,24 @@ mod imp {
 
 #[cfg(not(target_os = "windows"))]
 mod imp {
+    use super::{OverlayBridge, OverlayEvent};
+    use eframe::egui;
+    use std::sync::Arc;
+
     pub struct BorderOverlay;
     impl BorderOverlay {
-        pub fn new() -> Self {
+        pub fn new(_bridge: Arc<OverlayBridge>) -> Self {
             Self
+        }
+        pub fn set_egui_ctx(&self, _ctx: egui::Context) {}
+        pub fn drain_events(&self) -> Vec<OverlayEvent> {
+            Vec::new()
         }
         pub fn set_state(
             &mut self,
             _rect: Option<(i32, i32, i32, i32)>,
             _recording: bool,
+            _paused: bool,
             _show_header: bool,
         ) {
         }

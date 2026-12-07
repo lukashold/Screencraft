@@ -8,7 +8,7 @@ mod recorder;
 mod webcam_preview;
 
 use audio_meter::{default_input_device_name, list_output_devices, AudioCaptureConfig, AudioMonitor};
-use border_overlay::BorderOverlay;
+use border_overlay::{BorderOverlay, OverlayBridge, OverlayEvent, OverlaySnapshot};
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, RichText,
     ScrollArea, Sense, Stroke, Vec2,
@@ -140,6 +140,7 @@ struct ScreencraftApp {
     monitor_target: MonitorTarget,
     show_red_border: bool,
     border_overlay: BorderOverlay,
+    overlay_bridge: Arc<OverlayBridge>,
     dshow: DshowDevices,
     output_devices: Vec<String>,
     selected_speaker: Option<usize>,
@@ -189,7 +190,6 @@ struct ScreencraftApp {
     auto_stop_enabled: bool,
     auto_stop_seconds: u64,
 
-    session: Option<RecordingSession>,
     entries: Vec<MediaEntry>,
     selected_entry: Option<usize>,
     status: StatusMessage,
@@ -260,6 +260,10 @@ impl ScreencraftApp {
             }
         };
 
+        let overlay_bridge = Arc::new(OverlayBridge::new());
+        let border_overlay = BorderOverlay::new(Arc::clone(&overlay_bridge));
+        border_overlay.set_egui_ctx(cc.egui_ctx.clone());
+
         let mut app = Self {
             lang: Language::De,
             page: SidebarPage::Start,
@@ -269,7 +273,8 @@ impl ScreencraftApp {
             monitors,
             monitor_target: MonitorTarget::Single(0),
             show_red_border: true,
-            border_overlay: BorderOverlay::new(),
+            border_overlay,
+            overlay_bridge,
             dshow,
             output_devices,
             selected_speaker: None,
@@ -314,7 +319,6 @@ impl ScreencraftApp {
             ffmpeg_info,
             auto_stop_enabled: false,
             auto_stop_seconds: 300,
-            session: None,
             entries: Vec::new(),
             selected_entry: None,
             status,
@@ -388,15 +392,160 @@ impl ScreencraftApp {
         }
     }
 
+    fn is_recording(&self) -> bool {
+        self.overlay_bridge
+            .session
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+    }
+
+    fn is_paused(&self) -> bool {
+        self.overlay_bridge
+            .session
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.is_paused()))
+            .unwrap_or(false)
+    }
+
+    fn supports_pause(&self) -> bool {
+        self.overlay_bridge
+            .session
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.supports_pause))
+            .unwrap_or(false)
+    }
+
+    fn session_elapsed(&self) -> Duration {
+        self.overlay_bridge
+            .session
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.elapsed()))
+            .unwrap_or(Duration::ZERO)
+    }
+
+    fn toggle_session_pause(&mut self) {
+        if let Ok(mut g) = self.overlay_bridge.session.lock() {
+            if let Some(ref mut s) = *g {
+                s.toggle_pause();
+            }
+        }
+    }
+
+    fn take_session(&mut self) -> Option<RecordingSession> {
+        self.overlay_bridge
+            .session
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+    }
+
+    fn set_session(&mut self, session: RecordingSession) {
+        if let Ok(mut g) = self.overlay_bridge.session.lock() {
+            *g = Some(session);
+        }
+    }
+
+    fn build_record_config(&self) -> RecordConfig {
+        let effective_mode = match self.capture_mode {
+            CaptureMode::ScreenRegion(_) => CaptureMode::ScreenRegion(self.region),
+            other => other,
+        };
+        RecordConfig {
+            monitor_target: self.monitor_target,
+            output_dir: self.output_dir.clone(),
+            fps: self.fps,
+            crf: self.crf,
+            codec: self.codec,
+            capture_mode: effective_mode,
+            audio: self.build_audio_capture_config(),
+            video_device: self.active_video_device(),
+            webcam_pip: self.active_webcam_pip(),
+            overlay_text: if self.text_overlay_enabled {
+                Some(self.overlay_text.clone())
+            } else {
+                None
+            },
+        }
+    }
+
+    fn sync_overlay_snapshot(&self) {
+        if self.is_recording() {
+            return;
+        }
+        let snap = OverlaySnapshot {
+            record_config: self.build_record_config(),
+            shot_format: self.shot_format,
+            target_bounds: self.target_bounds(),
+        };
+        if let Ok(mut slot) = self.overlay_bridge.snapshot.lock() {
+            *slot = Some(snap);
+        }
+    }
+
+    fn handle_overlay_events(&mut self) {
+        if let Ok(mut st) = self.overlay_bridge.pending_status.lock() {
+            if let Some((msg, is_err, saved_path)) = st.take() {
+                if let Some(path) = saved_path {
+                    let ext = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    self.start_tab = match ext.as_str() {
+                        "webp" | "png" | "jpg" | "jpeg" => StartTab::Bilder,
+                        "m4a" | "wav" => StartTab::Audios,
+                        _ => StartTab::Videos,
+                    };
+                    self.refresh_entries();
+                    if let Some(idx) = self.entries.iter().position(|e| e.path == path) {
+                        self.selected_entry = Some(idx);
+                    }
+                }
+                self.set_status(msg, is_err);
+            }
+        }
+
+        for ev in self.border_overlay.drain_events() {
+            match ev {
+                OverlayEvent::ToggleRecord => self.toggle_recording(),
+                OverlayEvent::TogglePause => self.toggle_session_pause(),
+                OverlayEvent::Screenshot => self.capture_screenshot(),
+                OverlayEvent::CloseRegion => {
+                    if !self.is_recording() {
+                        self.capture_mode = CaptureMode::ScreenFullscreen;
+                        self.set_status("Zurück im Vollbildmodus.", false);
+                    }
+                }
+                OverlayEvent::MoveRegion { x, y } => {
+                    if !self.is_recording() {
+                        let (bx, by, bw, bh) = self.target_bounds();
+                        let max_x = bw.saturating_sub(self.region.width);
+                        let max_y = bh.saturating_sub(self.region.height);
+                        self.region.x = (x - bx).max(0).min(max_x as i32) as u32;
+                        self.region.y = (y - by).max(0).min(max_y as i32) as u32;
+                        if matches!(self.capture_mode, CaptureMode::ScreenRegion(_)) {
+                            self.capture_mode = CaptureMode::ScreenRegion(self.region);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn sync_border_overlay(&mut self) {
         if !self.show_red_border
             || self.region_picker.is_some()
             || self.capture_mode == CaptureMode::Device
         {
-            self.border_overlay.set_state(None, false, false);
+            self.border_overlay.set_state(None, false, false, false);
             return;
         }
-        let is_rec = self.session.is_some();
+        let is_rec = self.is_recording();
+        let is_paused = self.is_paused();
         let (bx, by, bw, bh) = self.target_bounds();
         let (rect, is_region) = match self.capture_mode {
             CaptureMode::ScreenRegion(_) => (
@@ -410,7 +559,8 @@ impl ScreencraftApp {
             ),
             _ => ((bx, by, bw as i32, bh as i32), false),
         };
-        self.border_overlay.set_state(Some(rect), is_rec, is_region);
+        self.border_overlay
+            .set_state(Some(rect), is_rec, is_paused, is_region);
     }
 
     fn selected_mic_name(&self) -> Option<String> {
@@ -544,7 +694,7 @@ impl ScreencraftApp {
     }
 
     fn toggle_recording(&mut self) {
-        if let Some(session) = self.session.take() {
+        if let Some(session) = self.take_session() {
             let result = session.stop();
             self.resume_audio_monitor();
             match result {
@@ -582,37 +732,14 @@ impl ScreencraftApp {
             std::thread::sleep(Duration::from_millis(180));
         }
 
-        let effective_mode = match self.capture_mode {
-            CaptureMode::ScreenRegion(_) => CaptureMode::ScreenRegion(self.region),
-            other => other,
-        };
+        let config = self.build_record_config();
+        let has_cam_pip = config.webcam_pip.is_some();
+        let wants_mic = config.audio.mic.is_some();
+        let wants_speaker = config.audio.speaker.is_some();
 
-        let webcam_pip = self.active_webcam_pip();
-        let has_cam_pip = webcam_pip.is_some();
-        let audio_cfg = self.build_audio_capture_config();
-        let wants_mic = audio_cfg.mic.is_some();
-        let wants_speaker = audio_cfg.speaker.is_some();
-
-        if audio_cfg.is_enabled() {
+        if config.audio.is_enabled() {
             self.audio_monitor.suspend_for_recording();
         }
-
-        let config = RecordConfig {
-            monitor_target: self.monitor_target,
-            output_dir: self.output_dir.clone(),
-            fps: self.fps,
-            crf: self.crf,
-            codec: self.codec,
-            capture_mode: effective_mode,
-            audio: audio_cfg,
-            video_device: self.active_video_device(),
-            webcam_pip,
-            overlay_text: if self.text_overlay_enabled {
-                Some(self.overlay_text.clone())
-            } else {
-                None
-            },
-        };
 
         match start_recording(config) {
             Ok(session) => {
@@ -640,7 +767,7 @@ impl ScreencraftApp {
                     ),
                     false,
                 );
-                self.session = Some(session);
+                self.set_session(session);
             }
             Err(err) => {
                 self.resume_audio_monitor();
@@ -650,7 +777,7 @@ impl ScreencraftApp {
     }
 
     fn toggle_audio_only_recording(&mut self) {
-        if self.session.is_some() {
+        if self.is_recording() {
             self.toggle_recording();
             return;
         }
@@ -665,7 +792,7 @@ impl ScreencraftApp {
         self.audio_monitor.suspend_for_recording();
         match start_audio_recording(&self.output_dir, audio_cfg) {
             Ok(session) => {
-                self.session = Some(session);
+                self.set_session(session);
                 self.set_status(format!("Audio-Aufnahme läuft ({label})..."), false);
             }
             Err(err) => {
@@ -736,10 +863,10 @@ impl ScreencraftApp {
     }
 
     fn start_region_picker(&mut self, ctx: &egui::Context) {
-        if self.session.is_some() {
+        if self.is_recording() {
             return;
         }
-        self.border_overlay.set_state(None, false, false);
+        self.border_overlay.set_state(None, false, false, false);
         match capture_target_rgba(self.monitor_target) {
             Ok((w, h, rgba)) => {
                 let color_img =
@@ -953,9 +1080,7 @@ impl ScreencraftApp {
         } else if f11 {
             self.capture_screenshot();
         } else if f9 {
-            if let Some(session) = self.session.as_mut() {
-                session.toggle_pause();
-            }
+            self.toggle_session_pause();
         }
     }
 
@@ -1068,14 +1193,10 @@ impl ScreencraftApp {
         if self.toolbar_collapsed {
             return;
         }
-        let is_recording = self.session.is_some();
-        let is_paused = self.session.as_ref().is_some_and(|s| s.is_paused());
-        let supports_pause = self.session.as_ref().is_some_and(|s| s.supports_pause);
-        let elapsed = self
-            .session
-            .as_ref()
-            .map(|s| s.elapsed())
-            .unwrap_or(Duration::ZERO);
+        let is_recording = self.is_recording();
+        let is_paused = self.is_paused();
+        let supports_pause = self.supports_pause();
+        let elapsed = self.session_elapsed();
 
         let mic_level = self.audio_monitor.mic_level();
         let speaker_level = self.audio_monitor.speaker_level();
@@ -1839,9 +1960,7 @@ impl ScreencraftApp {
                             },
                         );
                         if is_recording && supports_pause && pause_resp.clicked() {
-                            if let Some(session) = self.session.as_mut() {
-                                session.toggle_pause();
-                            }
+                            self.toggle_session_pause();
                         }
 
                         if is_recording {
@@ -1861,7 +1980,7 @@ impl ScreencraftApp {
     }
 
     fn render_monitor_strip(&mut self, ctx: &egui::Context) {
-        let is_recording = self.session.is_some();
+        let is_recording = self.is_recording();
         egui::TopBottomPanel::top("monitor_strip")
             .frame(
                 Frame::default()
@@ -2203,14 +2322,10 @@ impl ScreencraftApp {
     }
 
     fn render_live_capture_tab(&mut self, ui: &mut egui::Ui) {
-        let is_recording = self.session.is_some();
-        let is_paused = self.session.as_ref().is_some_and(|s| s.is_paused());
-        let supports_pause = self.session.as_ref().is_some_and(|s| s.supports_pause);
-        let elapsed = self
-            .session
-            .as_ref()
-            .map(|s| s.elapsed())
-            .unwrap_or(Duration::ZERO);
+        let is_recording = self.is_recording();
+        let is_paused = self.is_paused();
+        let supports_pause = self.supports_pause();
+        let elapsed = self.session_elapsed();
         let mic_level = self.audio_monitor.mic_level();
 
         Frame::default()
@@ -2364,9 +2479,7 @@ impl ScreencraftApp {
                             )
                             .clicked()
                         {
-                            if let Some(session) = self.session.as_mut() {
-                                session.toggle_pause();
-                            }
+                            self.toggle_session_pause();
                         }
                     }
 
@@ -2393,7 +2506,7 @@ impl ScreencraftApp {
 
         if self.start_tab == StartTab::Audios {
             ui.horizontal(|ui| {
-                let is_rec = self.session.is_some();
+                let is_rec = self.is_recording();
                 let btn_text = if is_rec {
                     "■ Audio-Aufnahme stoppen"
                 } else {
@@ -2720,7 +2833,7 @@ impl ScreencraftApp {
 
     fn render_video_page(&mut self, ui: &mut egui::Ui) {
         let tr = strings(self.lang);
-        let locked = self.session.is_some();
+        let locked = self.is_recording();
         let mic_level = self.audio_monitor.mic_level();
         ui.heading(RichText::new(tr.video_title).color(TEXT_PRIMARY));
         ui.add_space(8.0);
@@ -2960,7 +3073,7 @@ impl ScreencraftApp {
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.label(
-                    RichText::new("Screencraft v0.2.2")
+                    RichText::new("Screencraft v0.2.3")
                         .size(18.0)
                         .strong()
                         .color(ACCENT_BLUE),
@@ -3733,9 +3846,12 @@ impl ScreencraftApp {
 
 impl eframe::App for ScreencraftApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.overlay_bridge.heartbeat();
+        self.handle_overlay_events();
+        self.sync_overlay_snapshot();
         self.sync_border_overlay();
 
-        let wants_webcam_preview = self.session.is_none()
+        let wants_webcam_preview = !self.is_recording()
             && ((self.show_record_settings && self.settings_tab == SettingsTab::Webcam)
                 || self.show_webcam_modal
                 || (self.page == SidebarPage::Video && self.webcam_pip_enabled));
@@ -3770,8 +3886,8 @@ impl eframe::App for ScreencraftApp {
 
         self.handle_shortcuts(ctx);
 
-        if let Some(session) = self.session.as_ref() {
-            if self.auto_stop_enabled && session.elapsed().as_secs() >= self.auto_stop_seconds {
+        if self.is_recording() {
+            if self.auto_stop_enabled && self.session_elapsed().as_secs() >= self.auto_stop_seconds {
                 self.toggle_recording();
             } else {
                 ctx.request_repaint_after(Duration::from_millis(80));
