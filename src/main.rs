@@ -5,6 +5,7 @@ mod border_overlay;
 mod i18n;
 mod icons;
 mod recorder;
+mod webcam_preview;
 
 use audio_meter::{default_input_device_name, list_output_devices, AudioCaptureConfig, AudioMonitor};
 use border_overlay::BorderOverlay;
@@ -29,6 +30,7 @@ use recorder::{
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+use webcam_preview::{WebcamPreview, PREVIEW_H, PREVIEW_W};
 
 // Bandicam-inspiriertes Farbschema (Original-Palette)
 const BG_WINDOW: Color32 = Color32::from_rgb(29, 33, 40);
@@ -170,6 +172,9 @@ struct ScreencraftApp {
     region_picker: Option<RegionPickerState>,
 
     audio_monitor: AudioMonitor,
+    webcam_preview: WebcamPreview,
+    webcam_texture: Option<egui::TextureHandle>,
+    webcam_texture_seq: u64,
 
     capture_mode: CaptureMode,
     region: RegionRect,
@@ -295,6 +300,9 @@ impl ScreencraftApp {
             mouse_highlight_color: Color32::from_rgb(255, 224, 66),
             region_picker: None,
             audio_monitor,
+            webcam_preview: WebcamPreview::new(),
+            webcam_texture: None,
+            webcam_texture_seq: 0,
             capture_mode: CaptureMode::ScreenFullscreen,
             region: default_region,
             output_dir: default_dir,
@@ -566,6 +574,12 @@ impl ScreencraftApp {
                 }
             }
             return;
+        }
+
+        if self.webcam_preview.is_active() {
+            self.webcam_preview.stop();
+            self.webcam_texture = None;
+            std::thread::sleep(Duration::from_millis(180));
         }
 
         let effective_mode = match self.capture_mode {
@@ -2815,6 +2829,16 @@ impl ScreencraftApp {
                                 egui::Slider::new(&mut self.webcam_size_pct, 12..=36)
                                     .text("Webcam-Breite (%)"),
                             );
+                            if self.webcam_pip_enabled {
+                                ui.add_space(6.0);
+                                draw_webcam_live_box(
+                                    ui,
+                                    self.webcam_texture.as_ref(),
+                                    self.webcam_preview.error().as_deref(),
+                                    Vec2::new(256.0, 144.0),
+                                    true,
+                                );
+                            }
                         }
                     });
 
@@ -2936,7 +2960,7 @@ impl ScreencraftApp {
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.label(
-                    RichText::new("Screencraft v0.2.1")
+                    RichText::new("Screencraft v0.2.2")
                         .size(18.0)
                         .strong()
                         .color(ACCENT_BLUE),
@@ -3233,102 +3257,143 @@ impl ScreencraftApp {
 
                     match self.settings_tab {
                         SettingsTab::Ton => {
-                            ui.checkbox(&mut self.mic_enabled, "Ton aufnehmen");
-                            ui.add_space(8.0);
+                            let sp_lvl = self.audio_monitor.speaker_level();
+                            let mc_lvl = self.audio_monitor.mic_level();
+
+                            // 1) Systemton (Lautsprecher)
                             Frame::default()
                                 .fill(BG_WINDOW)
                                 .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                .corner_radius(CornerRadius::same(3))
+                                .corner_radius(CornerRadius::same(5))
                                 .inner_margin(Margin::same(10))
                                 .show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
-                                    ui.label(RichText::new("Primäre Tonaufnahme").strong());
+                                    let prev_sp_en = self.speaker_enabled;
+                                    ui.checkbox(
+                                        &mut self.speaker_enabled,
+                                        RichText::new("Systemton (Lautsprecher) aufnehmen").strong(),
+                                    );
+                                    if self.speaker_enabled != prev_sp_en {
+                                        let sp_name = self.selected_speaker_name();
+                                        self.audio_monitor
+                                            .switch_speaker(sp_name.as_deref(), self.speaker_enabled);
+                                    }
                                     ui.add_space(4.0);
-                                    ui.label("Lautsprecher:");
-                                    let cur_sp = if !self.speaker_enabled {
-                                        "Lautsprecher ausgeschaltet".to_string()
-                                    } else {
-                                        self.selected_speaker
-                                            .and_then(|i| self.output_devices.get(i))
-                                            .cloned()
-                                            .unwrap_or_else(|| "Standard-Ausgabegerät".into())
-                                    };
-                                    egui::ComboBox::from_id_salt("rec_set_speaker")
-                                        .selected_text(cur_sp)
-                                        .width(360.0)
-                                        .show_ui(ui, |ui| {
-                                            if ui
-                                                .selectable_label(
-                                                    self.speaker_enabled
-                                                        && self.selected_speaker.is_none(),
-                                                    "Standard-Ausgabegerät",
-                                                )
-                                                .clicked()
-                                            {
-                                                self.speaker_enabled = true;
-                                                self.selected_speaker = None;
-                                                self.audio_monitor.switch_speaker(None, true);
-                                            }
-                                            for (i, d) in self.output_devices.iter().enumerate() {
+                                    let cur_sp = self
+                                        .selected_speaker
+                                        .and_then(|i| self.output_devices.get(i))
+                                        .cloned()
+                                        .unwrap_or_else(|| "Standard-Ausgabegerät".into());
+                                    ui.add_enabled_ui(self.speaker_enabled, |ui| {
+                                        egui::ComboBox::from_id_salt("rec_set_speaker")
+                                            .selected_text(cur_sp)
+                                            .width(380.0)
+                                            .show_ui(ui, |ui| {
                                                 if ui
                                                     .selectable_label(
-                                                        self.speaker_enabled
-                                                            && self.selected_speaker == Some(i),
-                                                        d,
+                                                        self.selected_speaker.is_none(),
+                                                        "Standard-Ausgabegerät",
                                                     )
                                                     .clicked()
                                                 {
-                                                    self.speaker_enabled = true;
-                                                    self.selected_speaker = Some(i);
-                                                    self.audio_monitor
-                                                        .switch_speaker(Some(d), true);
+                                                    self.selected_speaker = None;
+                                                    self.audio_monitor.switch_speaker(None, true);
                                                 }
-                                            }
-                                            if ui
-                                                .selectable_label(
-                                                    !self.speaker_enabled,
-                                                    "-- ausgeschaltet --",
+                                                for (i, d) in self.output_devices.iter().enumerate() {
+                                                    if ui
+                                                        .selectable_label(
+                                                            self.selected_speaker == Some(i),
+                                                            d,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.selected_speaker = Some(i);
+                                                        self.audio_monitor
+                                                            .switch_speaker(Some(d), true);
+                                                    }
+                                                }
+                                            });
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label("Lautstärke:");
+                                            ui.add(
+                                                egui::Slider::new(
+                                                    &mut self.speaker_volume_pct,
+                                                    0..=200,
                                                 )
-                                                .clicked()
-                                            {
-                                                self.speaker_enabled = false;
-                                                self.audio_monitor.switch_speaker(None, false);
-                                            }
+                                                .suffix("%"),
+                                            );
                                         });
+                                        draw_mini_level_bar(
+                                            ui,
+                                            sp_lvl * (self.speaker_volume_pct as f32 / 100.0),
+                                            ACCENT_BLUE,
+                                        );
+                                    });
+                                });
 
-                                    ui.add_space(6.0);
-                                    ui.label("Mikrofon:");
+                            ui.add_space(6.0);
+
+                            // 2) Mikrofon (Sprache)
+                            Frame::default()
+                                .fill(BG_WINDOW)
+                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .corner_radius(CornerRadius::same(5))
+                                .inner_margin(Margin::same(10))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.checkbox(
+                                        &mut self.mic_enabled,
+                                        RichText::new("Mikrofon (Sprache) aufnehmen").strong(),
+                                    );
+                                    ui.add_space(4.0);
                                     let cur_mic = self
                                         .selected_mic_name()
                                         .unwrap_or_else(|| "Kein Mikrofon erkannt".into());
                                     let prev = self.selected_audio;
-                                    egui::ComboBox::from_id_salt("rec_set_mic")
-                                        .selected_text(cur_mic)
-                                        .width(360.0)
-                                        .show_ui(ui, |ui| {
-                                            for (i, d) in self.dshow.audio_devices.iter().enumerate()
-                                            {
-                                                ui.selectable_value(
-                                                    &mut self.selected_audio,
-                                                    Some(i),
-                                                    d,
-                                                );
-                                            }
+                                    ui.add_enabled_ui(self.mic_enabled, |ui| {
+                                        egui::ComboBox::from_id_salt("rec_set_mic")
+                                            .selected_text(cur_mic)
+                                            .width(380.0)
+                                            .show_ui(ui, |ui| {
+                                                for (i, d) in
+                                                    self.dshow.audio_devices.iter().enumerate()
+                                                {
+                                                    ui.selectable_value(
+                                                        &mut self.selected_audio,
+                                                        Some(i),
+                                                        d,
+                                                    );
+                                                }
+                                            });
+                                        if self.selected_audio != prev {
+                                            let name = self.selected_mic_name();
+                                            self.audio_monitor.switch_mic(name.as_deref());
+                                        }
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label("Lautstärke:");
+                                            ui.add(
+                                                egui::Slider::new(&mut self.mic_volume_pct, 0..=200)
+                                                    .suffix("%"),
+                                            );
                                         });
-                                    if self.selected_audio != prev {
-                                        let name = self.selected_mic_name();
-                                        self.audio_monitor.switch_mic(name.as_deref());
-                                    }
-
-                                    ui.add_space(6.0);
-                                    ui.horizontal(|ui| {
-                                        ui.label("Lautstärke:");
-                                        ui.add(
-                                            egui::Slider::new(&mut self.mic_volume_pct, 0..=200)
-                                                .suffix("%"),
+                                        draw_mini_level_bar(
+                                            ui,
+                                            mc_lvl * (self.mic_volume_pct as f32 / 100.0),
+                                            PAUSE_AMBER,
                                         );
                                     });
                                 });
+
+                            ui.add_space(6.0);
+                            if self.speaker_enabled && self.mic_enabled {
+                                draw_status_row(
+                                    ui,
+                                    true,
+                                    "Systemton und Mikrofon werden gleichzeitig aufgenommen und gemischt.",
+                                );
+                            }
                         }
                         SettingsTab::Webcam => {
                             ui.checkbox(&mut self.webcam_pip_enabled, "Webcam-Video hinzufügen");
@@ -3336,7 +3401,7 @@ impl ScreencraftApp {
                             Frame::default()
                                 .fill(BG_WINDOW)
                                 .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                .corner_radius(CornerRadius::same(3))
+                                .corner_radius(CornerRadius::same(5))
                                 .inner_margin(Margin::same(10))
                                 .show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
@@ -3347,7 +3412,7 @@ impl ScreencraftApp {
                                             .unwrap_or_else(|| "Keine Webcam erkannt".into());
                                         egui::ComboBox::from_id_salt("rec_set_cam")
                                             .selected_text(cur)
-                                            .width(290.0)
+                                            .width(310.0)
                                             .show_ui(ui, |ui| {
                                                 for (i, d) in
                                                     self.dshow.video_devices.iter().enumerate()
@@ -3360,28 +3425,45 @@ impl ScreencraftApp {
                                                 }
                                             });
                                     });
+
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        RichText::new("Live-Vorschau")
+                                            .size(11.5)
+                                            .strong()
+                                            .color(TEXT_MUTED),
+                                    );
+                                    ui.add_space(3.0);
+                                    draw_webcam_live_box(
+                                        ui,
+                                        self.webcam_texture.as_ref(),
+                                        self.webcam_preview.error().as_deref(),
+                                        Vec2::new(320.0, 180.0),
+                                        self.active_video_device().is_some(),
+                                    );
+
                                     ui.add_space(8.0);
                                     ui.horizontal(|ui| {
                                         ui.label("Position:");
-                                        // Interaktive Bandicam-Positionsvorschau (4 Ecken klickbar!)
+                                        // Interaktive Bandicam-Positionsvorschau (4 Ecken klickbar, inkl. Live-Bild!)
                                         let (prev_rect, prev_resp) = ui.allocate_exact_size(
-                                            Vec2::new(180.0, 108.0),
+                                            Vec2::new(180.0, 104.0),
                                             Sense::click(),
                                         );
                                         ui.painter().rect_filled(
                                             prev_rect,
-                                            CornerRadius::same(2),
-                                            Color32::from_rgb(46, 48, 52),
+                                            CornerRadius::same(3),
+                                            Color32::from_rgb(38, 42, 48),
                                         );
                                         ui.painter().rect_stroke(
                                             prev_rect,
-                                            CornerRadius::same(2),
+                                            CornerRadius::same(3),
                                             Stroke::new(1.0_f32, BORDER_SUBTLE),
                                             egui::StrokeKind::Inside,
                                         );
                                         let box_w =
                                             prev_rect.width() * (self.webcam_size_pct as f32 / 100.0);
-                                        let box_h = box_w * 0.62;
+                                        let box_h = box_w * (9.0 / 16.0);
                                         let pad = 6.0;
                                         let cam_min = match self.webcam_corner {
                                             WebcamCorner::TopLeft => {
@@ -3400,14 +3482,34 @@ impl ScreencraftApp {
                                                 prev_rect.bottom() - pad - box_h,
                                             ),
                                         };
-                                        ui.painter().rect_filled(
-                                            egui::Rect::from_min_size(
-                                                cam_min,
-                                                Vec2::new(box_w, box_h),
-                                            ),
-                                            CornerRadius::same(2),
-                                            Color32::from_rgb(168, 174, 182),
+                                        let pip_rect = egui::Rect::from_min_size(
+                                            cam_min,
+                                            Vec2::new(box_w, box_h),
                                         );
+                                        if let Some(ref tex) = self.webcam_texture {
+                                            let uv = egui::Rect::from_min_max(
+                                                egui::pos2(0.0, 0.0),
+                                                egui::pos2(1.0, 1.0),
+                                            );
+                                            ui.painter().image(
+                                                tex.id(),
+                                                pip_rect,
+                                                uv,
+                                                Color32::WHITE,
+                                            );
+                                            ui.painter().rect_stroke(
+                                                pip_rect,
+                                                CornerRadius::same(2),
+                                                Stroke::new(1.0_f32, ACCENT_BLUE),
+                                                egui::StrokeKind::Outside,
+                                            );
+                                        } else {
+                                            ui.painter().rect_filled(
+                                                pip_rect,
+                                                CornerRadius::same(2),
+                                                Color32::from_rgb(168, 174, 182),
+                                            );
+                                        }
                                         if prev_resp.clicked() {
                                             if let Some(pos) = prev_resp.interact_pointer_pos() {
                                                 let right = pos.x >= prev_rect.center().x;
@@ -3632,6 +3734,34 @@ impl ScreencraftApp {
 impl eframe::App for ScreencraftApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.sync_border_overlay();
+
+        let wants_webcam_preview = self.session.is_none()
+            && ((self.show_record_settings && self.settings_tab == SettingsTab::Webcam)
+                || self.show_webcam_modal
+                || (self.page == SidebarPage::Video && self.webcam_pip_enabled));
+        if wants_webcam_preview {
+            let cam = self.active_video_device();
+            self.webcam_preview.ensure_device(cam.as_deref());
+            if let Some((seq, rgba)) = self.webcam_preview.take_if_newer(self.webcam_texture_seq) {
+                self.webcam_texture_seq = seq;
+                let img = egui::ColorImage::from_rgba_unmultiplied([PREVIEW_W, PREVIEW_H], &rgba);
+                match self.webcam_texture.as_mut() {
+                    Some(tex) => tex.set(img, egui::TextureOptions::LINEAR),
+                    None => {
+                        self.webcam_texture = Some(ctx.load_texture(
+                            "webcam_live_preview",
+                            img,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                }
+            }
+            ctx.request_repaint_after(Duration::from_millis(55));
+        } else if self.webcam_preview.is_active() || self.webcam_texture.is_some() {
+            self.webcam_preview.stop();
+            self.webcam_texture = None;
+            self.webcam_texture_seq = 0;
+        }
 
         if self.region_picker.is_some() {
             self.render_region_picker(ctx);
@@ -3938,6 +4068,117 @@ fn draw_popup_action_row(
 
     prepared.paint(ui);
     interact.clicked()
+}
+
+fn draw_mini_level_bar(ui: &mut egui::Ui, level: f32, accent: Color32) {
+    let w = ui.available_width().min(380.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 5.0), Sense::hover());
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::same(2),
+        Color32::from_rgb(24, 28, 34),
+    );
+    let clamped = level.clamp(0.0, 1.0);
+    let fill_w = rect.width() * clamped;
+    if fill_w > 1.0 {
+        let col = if clamped > 0.85 { REC_RED } else { accent };
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height())),
+            CornerRadius::same(2),
+            col,
+        );
+    }
+}
+
+fn draw_webcam_live_box(
+    ui: &mut egui::Ui,
+    texture: Option<&egui::TextureHandle>,
+    error: Option<&str>,
+    size: Vec2,
+    has_device: bool,
+) {
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::same(6),
+        Color32::from_rgb(20, 24, 30),
+    );
+
+    if let Some(tex) = texture {
+        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        ui.painter().image(tex.id(), rect, uv, Color32::WHITE);
+
+        // Grünes LIVE-Badge oben links
+        let badge = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + 8.0, rect.top() + 8.0),
+            Vec2::new(50.0, 18.0),
+        );
+        ui.painter().rect_filled(
+            badge,
+            CornerRadius::same(4),
+            Color32::from_rgba_unmultiplied(16, 20, 26, 210),
+        );
+        ui.painter().circle_filled(
+            egui::pos2(badge.left() + 10.0, badge.center().y),
+            3.5,
+            STATUS_OK,
+        );
+        ui.painter().text(
+            egui::pos2(badge.left() + 18.0, badge.center().y),
+            Align2::LEFT_CENTER,
+            "LIVE",
+            FontId::proportional(10.5),
+            Color32::WHITE,
+        );
+    } else if let Some(err) = error {
+        ui.painter().text(
+            egui::pos2(rect.center().x, rect.center().y - 10.0),
+            Align2::CENTER_CENTER,
+            "Webcam-Vorschau nicht verfügbar",
+            FontId::proportional(12.5),
+            STATUS_ERR,
+        );
+        let short_err = if err.chars().count() > 54 {
+            format!("{}...", err.chars().take(54).collect::<String>())
+        } else {
+            err.to_string()
+        };
+        ui.painter().text(
+            egui::pos2(rect.center().x, rect.center().y + 10.0),
+            Align2::CENTER_CENTER,
+            short_err,
+            FontId::proportional(10.5),
+            TEXT_MUTED,
+        );
+    } else {
+        let msg = if has_device {
+            "Kamera wird gestartet..."
+        } else {
+            "Keine Webcam erkannt"
+        };
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            msg,
+            FontId::proportional(12.5),
+            TEXT_MUTED,
+        );
+    }
+
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(6),
+        Stroke::new(1.0_f32, BORDER_SUBTLE),
+        egui::StrokeKind::Inside,
+    );
+
+    #[cfg(target_os = "windows")]
+    if error.is_some() {
+        ui.add_space(4.0);
+        if ui.button("Windows Kamera-Datenschutz öffnen").clicked() {
+            let _ = opener::open("ms-settings:privacy-webcam");
+        }
+    }
 }
 
 fn draw_status_row(ui: &mut egui::Ui, ok: bool, text: &str) {
