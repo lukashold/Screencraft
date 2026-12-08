@@ -5,6 +5,7 @@ mod border_overlay;
 mod i18n;
 mod icons;
 mod recorder;
+mod video_editor;
 mod webcam_preview;
 
 use audio_meter::{default_input_device_name, list_output_devices, AudioCaptureConfig, AudioMonitor};
@@ -22,14 +23,19 @@ use icons::{
 };
 use recorder::{
     capture_target_rgba, combined_monitors_bounds, detect_dshow_devices, detect_monitors,
-    ffmpeg_available, ffmpeg_location_label, lossless_trim_video, start_audio_recording,
+    detect_supported_codecs, ffmpeg_available, ffmpeg_location_label, start_audio_recording,
     start_recording, take_screenshot_area, CaptureMode, DshowDevices, MonitorInfo, MonitorTarget,
     RecordConfig, RecordingSession, RegionRect, ShotFormat, VideoCodec, WebcamCorner,
     WebcamOverlayConfig,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
+use video_editor::{
+    spawn_export, spawn_extra_waveform, spawn_load_video, spawn_preview_frame, AudioMixMode,
+    CensorRegion, CensorStyle, EditorAsyncSlots, ExportRequest, PREVIEW_H as ED_PREVIEW_H,
+    PREVIEW_W as ED_PREVIEW_W, THUMB_H, THUMB_W,
+};
 use webcam_preview::{WebcamPreview, PREVIEW_H, PREVIEW_W};
 
 // Eigenständiges Screencraft-Farbschema (Obsidian Slate & Electric Teal)
@@ -59,6 +65,7 @@ const STATUS_ERR: Color32 = Color32::from_rgb(248, 113, 113);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SidebarPage {
     Start,
+    Schnitt,
     Allgemein,
     Video,
     Bild,
@@ -114,11 +121,127 @@ enum SettingsTab {
     Optionen,
 }
 
-struct TrimModalState {
-    open: bool,
-    target_path: Option<PathBuf>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditorInspectorTab {
+    Zensur,
+    Tonspur,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TimelineDragKind {
+    None,
+    Playhead,
+    TrimStart,
+    TrimEnd,
+}
+
+struct VideoEditorState {
+    path: Option<PathBuf>,
+    loading: bool,
+    exporting: bool,
+    duration_sec: f64,
+    video_w: u32,
+    video_h: u32,
+    has_audio: bool,
+
     start_sec: f64,
     end_sec: f64,
+    playhead_sec: f64,
+    playing: bool,
+    last_play_tick: Instant,
+    zoom: f32,
+    timeline_drag: TimelineDragKind,
+
+    preview_tex: Option<egui::TextureHandle>,
+    preview_req_id: u64,
+    last_requested_sec: f64,
+    thumb_textures: Vec<egui::TextureHandle>,
+    waveform: Vec<f32>,
+
+    inspector_tab: EditorInspectorTab,
+    new_censor_style: CensorStyle,
+    censors: Vec<CensorRegion>,
+    censor_drag_start: Option<egui::Pos2>,
+    censor_drag_cur: Option<egui::Pos2>,
+
+    audio_mode: AudioMixMode,
+    original_volume_pct: u32,
+    extra_audio_path: Option<PathBuf>,
+    extra_waveform: Vec<f32>,
+    extra_volume_pct: u32,
+
+    async_slots: Arc<EditorAsyncSlots>,
+}
+
+impl VideoEditorState {
+    fn new() -> Self {
+        Self {
+            path: None,
+            loading: false,
+            exporting: false,
+            duration_sec: 10.0,
+            video_w: 1920,
+            video_h: 1080,
+            has_audio: false,
+            start_sec: 0.0,
+            end_sec: 10.0,
+            playhead_sec: 0.0,
+            playing: false,
+            last_play_tick: Instant::now(),
+            zoom: 1.0,
+            timeline_drag: TimelineDragKind::None,
+            preview_tex: None,
+            preview_req_id: 0,
+            last_requested_sec: -1.0,
+            thumb_textures: Vec::new(),
+            waveform: Vec::new(),
+            inspector_tab: EditorInspectorTab::Zensur,
+            new_censor_style: CensorStyle::Blur,
+            censors: Vec::new(),
+            censor_drag_start: None,
+            censor_drag_cur: None,
+            audio_mode: AudioMixMode::KeepOriginal,
+            original_volume_pct: 100,
+            extra_audio_path: None,
+            extra_waveform: Vec::new(),
+            extra_volume_pct: 80,
+            async_slots: Arc::new(EditorAsyncSlots::default()),
+        }
+    }
+
+    fn load_file(&mut self, path: PathBuf) {
+        self.path = Some(path.clone());
+        self.loading = true;
+        self.playing = false;
+        self.preview_tex = None;
+        self.thumb_textures.clear();
+        self.waveform.clear();
+        self.censors.clear();
+        self.censor_drag_start = None;
+        self.censor_drag_cur = None;
+        self.zoom = 1.0;
+        self.playhead_sec = 0.0;
+        self.last_requested_sec = 0.0;
+        spawn_load_video(path, Arc::clone(&self.async_slots));
+    }
+
+    fn request_preview_at(&mut self, sec: f64) {
+        let clamped = sec.clamp(0.0, self.duration_sec.max(0.1));
+        self.playhead_sec = clamped;
+        if (clamped - self.last_requested_sec).abs() < 0.06 {
+            return;
+        }
+        if let Some(ref path) = self.path {
+            self.last_requested_sec = clamped;
+            self.preview_req_id = self.preview_req_id.wrapping_add(1);
+            spawn_preview_frame(
+                path.clone(),
+                clamped,
+                self.preview_req_id,
+                Arc::clone(&self.async_slots),
+            );
+        }
+    }
 }
 
 struct RegionPickerState {
@@ -134,7 +257,9 @@ struct ScreencraftApp {
     page: SidebarPage,
     start_tab: StartTab,
     sort_order: SortOrder,
-    toolbar_collapsed: bool,
+    body_collapsed: bool,
+    expanded_window_height: f32,
+    available_codecs: Vec<VideoCodec>,
 
     monitors: Vec<MonitorInfo>,
     monitor_target: MonitorTarget,
@@ -193,7 +318,7 @@ struct ScreencraftApp {
     entries: Vec<MediaEntry>,
     selected_entry: Option<usize>,
     status: StatusMessage,
-    trim_modal: TrimModalState,
+    editor: VideoEditorState,
 }
 
 impl ScreencraftApp {
@@ -210,6 +335,11 @@ impl ScreencraftApp {
         let output_devices = list_output_devices();
         let ffmpeg_ok = ffmpeg_available();
         let ffmpeg_info = ffmpeg_location_label();
+        let available_codecs = detect_supported_codecs().to_vec();
+        let initial_codec = available_codecs
+            .first()
+            .copied()
+            .unwrap_or(VideoCodec::HevcCpu);
 
         let default_region = monitors
             .first()
@@ -269,7 +399,9 @@ impl ScreencraftApp {
             page: SidebarPage::Start,
             start_tab: StartTab::Videos,
             sort_order: SortOrder::Datum,
-            toolbar_collapsed: false,
+            body_collapsed: false,
+            expanded_window_height: 640.0,
+            available_codecs,
             monitors,
             monitor_target: MonitorTarget::Single(0),
             show_red_border: true,
@@ -313,7 +445,7 @@ impl ScreencraftApp {
             output_dir: default_dir,
             fps: 30,
             crf: 26,
-            codec: VideoCodec::HevcCpu,
+            codec: initial_codec,
             shot_format: ShotFormat::WebP,
             ffmpeg_ok,
             ffmpeg_info,
@@ -322,12 +454,7 @@ impl ScreencraftApp {
             entries: Vec::new(),
             selected_entry: None,
             status,
-            trim_modal: TrimModalState {
-                open: false,
-                target_path: None,
-                start_sec: 0.0,
-                end_sec: 10.0,
-            },
+            editor: VideoEditorState::new(),
         };
         app.refresh_entries();
         app
@@ -879,9 +1006,189 @@ impl ScreencraftApp {
     }
 
     fn open_trim_modal(&mut self, path_override: Option<PathBuf>) {
-        let target = path_override.or_else(|| self.selected_entry_path());
-        self.trim_modal.target_path = target;
-        self.trim_modal.open = true;
+        let target = path_override
+            .or_else(|| self.selected_entry_path())
+            .filter(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| {
+                        matches!(
+                            e.to_ascii_lowercase().as_str(),
+                            "mp4" | "mkv" | "webm" | "mov" | "avi"
+                        )
+                    })
+            });
+        self.page = SidebarPage::Schnitt;
+        if let Some(p) = target {
+            if self.editor.path.as_ref() != Some(&p) {
+                self.editor.load_file(p);
+            }
+        } else if self.editor.path.is_none() {
+            // Automatisch das neueste Video im Ausgabeordner vorladen, falls vorhanden
+            if let Ok(rd) = std::fs::read_dir(&self.output_dir) {
+                let mut vids: Vec<(SystemTime, PathBuf)> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.is_file()
+                            && p.extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| {
+                                    matches!(
+                                        e.to_ascii_lowercase().as_str(),
+                                        "mp4" | "mkv" | "webm" | "mov"
+                                    )
+                                })
+                    })
+                    .map(|p| {
+                        let m = p
+                            .metadata()
+                            .and_then(|md| md.modified())
+                            .unwrap_or(SystemTime::UNIX_EPOCH);
+                        (m, p)
+                    })
+                    .collect();
+                vids.sort_by(|a, b| b.0.cmp(&a.0));
+                if let Some((_, newest)) = vids.into_iter().next() {
+                    self.editor.load_file(newest);
+                }
+            }
+        }
+    }
+
+    fn poll_video_editor_async(&mut self, ctx: &egui::Context) {
+        let loaded = self
+            .editor
+            .async_slots
+            .loaded_video
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some(res) = loaded {
+            self.editor.loading = false;
+            match res {
+                Ok(assets) => {
+                    self.editor.path = Some(assets.path);
+                    self.editor.duration_sec = assets.meta.duration_sec;
+                    self.editor.video_w = assets.meta.width;
+                    self.editor.video_h = assets.meta.height;
+                    self.editor.has_audio = assets.meta.has_audio;
+                    self.editor.start_sec = 0.0;
+                    self.editor.end_sec = assets.meta.duration_sec;
+                    self.editor.playhead_sec = 0.0;
+                    self.editor.last_requested_sec = 0.0;
+                    self.editor.waveform = assets.waveform;
+
+                    if let Some(rgba) = assets.first_frame_rgba {
+                        let img = egui::ColorImage::from_rgba_unmultiplied(
+                            [ED_PREVIEW_W, ED_PREVIEW_H],
+                            &rgba,
+                        );
+                        self.editor.preview_tex = Some(ctx.load_texture(
+                            "editor_preview_frame",
+                            img,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+
+                    self.editor.thumb_textures = assets
+                        .thumbs_rgba
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, rgba)| {
+                            let img = egui::ColorImage::from_rgba_unmultiplied(
+                                [THUMB_W, THUMB_H],
+                                &rgba,
+                            );
+                            ctx.load_texture(
+                                format!("editor_thumb_{i}"),
+                                img,
+                                egui::TextureOptions::LINEAR,
+                            )
+                        })
+                        .collect();
+                }
+                Err(err) => {
+                    self.set_status(err, true);
+                }
+            }
+        }
+
+        let new_frame = self
+            .editor
+            .async_slots
+            .preview_frame
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some((_id, rgba)) = new_frame {
+            let img = egui::ColorImage::from_rgba_unmultiplied([ED_PREVIEW_W, ED_PREVIEW_H], &rgba);
+            match self.editor.preview_tex.as_mut() {
+                Some(tex) => tex.set(img, egui::TextureOptions::LINEAR),
+                None => {
+                    self.editor.preview_tex = Some(ctx.load_texture(
+                        "editor_preview_frame",
+                        img,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+            }
+        }
+
+        let extra_wf = self
+            .editor
+            .async_slots
+            .extra_waveform
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some((p, wf)) = extra_wf {
+            if self.editor.extra_audio_path.as_ref() == Some(&p) {
+                self.editor.extra_waveform = wf;
+            }
+        }
+
+        let export_res = self
+            .editor
+            .async_slots
+            .export_result
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some(res) = export_res {
+            self.editor.exporting = false;
+            match res {
+                Ok(out_path) => {
+                    self.start_tab = StartTab::Videos;
+                    self.refresh_entries();
+                    if let Some(idx) = self.entries.iter().position(|e| e.path == out_path) {
+                        self.selected_entry = Some(idx);
+                    }
+                    self.set_status(
+                        format!("Exportiert: {}", display_name(&out_path)),
+                        false,
+                    );
+                }
+                Err(err) => self.set_status(err, true),
+            }
+        }
+
+        if self.editor.playing {
+            let dt = self.editor.last_play_tick.elapsed().as_secs_f64();
+            if dt >= 0.14 {
+                self.editor.last_play_tick = Instant::now();
+                let next = self.editor.playhead_sec + dt;
+                if next >= self.editor.end_sec {
+                    self.editor.playing = false;
+                    self.editor.request_preview_at(self.editor.start_sec);
+                } else {
+                    self.editor.request_preview_at(next);
+                }
+            }
+            ctx.request_repaint_after(Duration::from_millis(60));
+        } else if self.editor.loading || self.editor.exporting {
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
     }
 
     fn start_region_picker(&mut self, ctx: &egui::Context) {
@@ -1120,19 +1427,21 @@ impl ScreencraftApp {
                         ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::hover());
                     draw_brand_emblem(ui.painter(), emblem_rect.center(), ACCENT_BLUE, REC_RED);
                     ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("Screen")
-                            .size(16.0)
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.add_space(-5.0);
-                    ui.label(
-                        RichText::new("craft")
-                            .size(16.0)
-                            .strong()
-                            .color(ACCENT_BLUE),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.label(
+                            RichText::new("Screen")
+                                .size(16.0)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.label(
+                            RichText::new("craft")
+                                .size(16.0)
+                                .strong()
+                                .color(ACCENT_BLUE),
+                        );
+                    });
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
@@ -1217,9 +1526,6 @@ impl ScreencraftApp {
     }
 
     fn render_action_toolbar(&mut self, ctx: &egui::Context) {
-        if self.toolbar_collapsed {
-            return;
-        }
         let is_recording = self.is_recording();
         let is_paused = self.is_paused();
         let supports_pause = self.supports_pause();
@@ -2254,7 +2560,7 @@ impl ScreencraftApp {
                         draw_chevron(
                             ui.painter(),
                             chev_rect.center(),
-                            !self.toolbar_collapsed,
+                            !self.body_collapsed,
                             4.2,
                             if chev_resp.hovered() {
                                 TEXT_PRIMARY
@@ -2262,11 +2568,34 @@ impl ScreencraftApp {
                                 TEXT_MUTED
                             },
                         );
-                        if chev_resp
-                            .on_hover_text("Werkzeugleiste ein-/ausblenden")
-                            .clicked()
-                        {
-                            self.toolbar_collapsed = !self.toolbar_collapsed;
+                        let chev_tip = if self.body_collapsed {
+                            "Unteren Bereich wieder ausklappen"
+                        } else {
+                            "Unteren Bereich einklappen (Kompaktmodus)"
+                        };
+                        if chev_resp.on_hover_text(chev_tip).clicked() {
+                            let cur_rect = ctx.input(|i| i.screen_rect());
+                            self.body_collapsed = !self.body_collapsed;
+                            if self.body_collapsed {
+                                if cur_rect.height() >= 320.0 {
+                                    self.expanded_window_height = cur_rect.height();
+                                }
+                                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(
+                                    Vec2::new(680.0, 152.0),
+                                ));
+                                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
+                                    cur_rect.width().max(720.0),
+                                    168.0,
+                                )));
+                            } else {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(
+                                    Vec2::new(720.0, 520.0),
+                                ));
+                                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
+                                    cur_rect.width().max(860.0),
+                                    self.expanded_window_height.max(580.0),
+                                )));
+                            }
                         }
                         ui.label(RichText::new("|").color(BORDER_SUBTLE));
                         let (m_rect, m_resp) =
@@ -2402,23 +2731,34 @@ impl ScreencraftApp {
 
                 ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
                     ui.add_space(4.0);
+                    let active_cut = self.page == SidebarPage::Schnitt;
                     let cut_btn = egui::Button::new(
                         RichText::new("✂  Videoschnitt")
                             .size(12.5)
                             .strong()
-                            .color(TEXT_PRIMARY),
+                            .color(if active_cut {
+                                Color32::from_rgb(12, 18, 22)
+                            } else {
+                                TEXT_PRIMARY
+                            }),
                     )
-                    .fill(BG_CARD)
+                    .fill(if active_cut { ACCENT_BLUE } else { BG_CARD })
                     .stroke(Stroke::new(
                         1.0_f32,
-                        Color32::from_rgba_unmultiplied(20, 184, 166, 110),
+                        if active_cut {
+                            ACCENT_BLUE
+                        } else {
+                            Color32::from_rgba_unmultiplied(20, 184, 166, 110)
+                        },
                     ))
                     .min_size(Vec2::new(ui.available_width(), 34.0))
                     .corner_radius(CornerRadius::same(8));
 
                     if ui
                         .add(cut_btn)
-                        .on_hover_text("Verlustfreier Videoschnitt ohne Neukodierung (FFmpeg -c copy)")
+                        .on_hover_text(
+                            "Timeline-Videoschnitt, Zensieren (Blur/Pixel) & Tonspur hinzufügen",
+                        )
                         .clicked()
                     {
                         self.open_trim_modal(None);
@@ -3021,9 +3361,9 @@ impl ScreencraftApp {
                     .inner_margin(Margin::same(12))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
-                        ui.label(RichText::new("Video-Codec").strong().color(TEXT_PRIMARY));
+                        ui.label(RichText::new("Video-Codec (auf diesem PC verfügbar)").strong().color(TEXT_PRIMARY));
                         ui.add_space(4.0);
-                        for codec in VideoCodec::ALL {
+                        for &codec in &self.available_codecs {
                             ui.radio_value(&mut self.codec, codec, codec.label());
                         }
                         ui.add_space(4.0);
@@ -3247,7 +3587,7 @@ impl ScreencraftApp {
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.label(
-                    RichText::new("Screencraft v0.2.5")
+                    RichText::new("Screencraft v0.3.0")
                         .size(18.0)
                         .strong()
                         .color(ACCENT_BLUE),
@@ -3263,104 +3603,917 @@ impl ScreencraftApp {
             });
     }
 
-    fn render_modals(&mut self, ctx: &egui::Context) {
-        // 1. Screencut Modal
-        if self.trim_modal.open {
-            let mut open = self.trim_modal.open;
-            let mut execute_trim = false;
-            let mut pick_file = false;
+    fn render_video_editor_page(&mut self, ui: &mut egui::Ui) {
+        let mut pick_video = false;
+        let mut pick_audio = false;
+        let mut trigger_export = false;
 
-            egui::Window::new("Videoschnitt – Verlustfrei")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .default_width(390.0)
-                .show(ctx, |ui| {
-                    ui.label(
-                        RichText::new("Schneidet MP4-Aufnahmen verlustfrei per FFmpeg (-c copy).")
-                            .size(12.0)
+        // 1) Kopfzeile des Videoschnitt-Studios
+        ui.horizontal(|ui| {
+            ui.heading(RichText::new("Videoschnitt-Studio").color(TEXT_PRIMARY));
+            ui.add_space(10.0);
+            if ui.button("📂 Video öffnen...").clicked() {
+                pick_video = true;
+            }
+            if let Some(ref p) = self.editor.path {
+                ui.label(
+                    RichText::new(format!(
+                        "{}  •  {}×{}  •  {}",
+                        display_name(p),
+                        self.editor.video_w,
+                        self.editor.video_h,
+                        format_sec_short(self.editor.duration_sec)
+                    ))
+                    .size(12.0)
+                    .color(TEXT_MUTED),
+                );
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let can_export = self.editor.path.is_some()
+                    && !self.editor.loading
+                    && !self.editor.exporting;
+                let has_filters = !self.editor.censors.is_empty()
+                    || self.editor.audio_mode != AudioMixMode::KeepOriginal
+                    || self.editor.original_volume_pct != 100;
+                let exp_label = if self.editor.exporting {
+                    "Exportiere..."
+                } else if has_filters {
+                    "Exportieren (Zensur / Audio)"
+                } else {
+                    "✂ Verlustfrei exportieren"
+                };
+                if ui
+                    .add_enabled(
+                        can_export,
+                        egui::Button::new(
+                            RichText::new(exp_label)
+                                .strong()
+                                .color(Color32::from_rgb(12, 18, 22)),
+                        )
+                        .fill(ACCENT_BLUE)
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(Vec2::new(165.0, 28.0)),
+                    )
+                    .clicked()
+                {
+                    trigger_export = true;
+                }
+            });
+        });
+
+        ui.add_space(8.0);
+
+        if self.editor.path.is_none() {
+            Frame::default()
+                .fill(BG_CARD)
+                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(24))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("Kein Video geladen")
+                                .size(15.0)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "Wähle eine Aufnahme, um sie per Timeline zu verkürzen, Bereiche per Maus zu zensieren oder eine Tonspur hinzuzufügen.",
+                            )
                             .color(TEXT_MUTED),
-                    );
-                    ui.add_space(8.0);
-
-                    let file_text = self
-                        .trim_modal
-                        .target_path
-                        .as_ref()
-                        .map(|p| p.to_string_lossy().to_string())
-                        .unwrap_or_else(|| "Keine Videodatei gewählt".into());
-
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(file_text).size(12.0));
-                        if ui.button("Datei wählen...").clicked() {
-                            pick_file = true;
-                        }
-                    });
-
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.label("Start (Sek.):");
-                        ui.add(
-                            egui::DragValue::new(&mut self.trim_modal.start_sec)
-                                .speed(0.2)
-                                .range(0.0..=86_400.0),
                         );
                         ui.add_space(12.0);
-                        ui.label("Ende (Sek.):");
-                        ui.add(
-                            egui::DragValue::new(&mut self.trim_modal.end_sec)
-                                .speed(0.2)
-                                .range(0.1..=86_400.0),
-                        );
-                    });
-
-                    ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        let can_run = self.trim_modal.target_path.is_some();
-                        if ui
-                            .add_enabled(can_run, egui::Button::new("✂ Verlustfrei schneiden"))
-                            .clicked()
-                        {
-                            execute_trim = true;
-                        }
-                        if ui.button("Schließen").clicked() {
-                            self.trim_modal.open = false;
+                        if ui.button("📂 Videodatei auswählen...").clicked() {
+                            pick_video = true;
                         }
                     });
                 });
+        } else {
+            // 2) Oberer Bereich: Links Videovorschau (mit Maus-Zensur), rechts Zensur/Tonspur-Inspector
+            ui.horizontal_top(|ui| {
+                // --- Linke Spalte: Videovorschau + Transport ---
+                ui.vertical(|ui| {
+                    let preview_size = Vec2::new(384.0, 216.0);
+                    let (p_rect, p_resp) =
+                        ui.allocate_exact_size(preview_size, Sense::click_and_drag());
+                    ui.painter().rect_filled(
+                        p_rect,
+                        CornerRadius::same(6),
+                        Color32::from_rgb(14, 17, 22),
+                    );
 
-            if !open {
-                self.trim_modal.open = false;
-            }
-            if pick_file {
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_directory(&self.output_dir)
-                    .add_filter("Video", &["mp4", "mkv", "webm", "mov"])
-                    .pick_file()
-                {
-                    self.trim_modal.target_path = Some(path);
-                }
-            }
-            if execute_trim {
-                if let Some(path) = self.trim_modal.target_path.clone() {
-                    match lossless_trim_video(
-                        &path,
-                        self.trim_modal.start_sec,
-                        self.trim_modal.end_sec,
-                    ) {
-                        Ok(out) => {
-                            self.refresh_entries();
-                            self.trim_modal.open = false;
-                            self.set_status(
-                                format!("Geschnitten gespeichert: {}", display_name(&out)),
-                                false,
-                            );
-                        }
-                        Err(err) => self.set_status(err, true),
+                    if let Some(ref tex) = self.editor.preview_tex {
+                        let uv = egui::Rect::from_min_max(
+                            egui::pos2(0.0, 0.0),
+                            egui::pos2(1.0, 1.0),
+                        );
+                        ui.painter()
+                            .image(tex.id(), p_rect, uv, Color32::WHITE);
+                    } else {
+                        let msg = if self.editor.loading {
+                            "Analysiere Video, Filmstreifen & Wellenform..."
+                        } else {
+                            "Vorschau wird geladen..."
+                        };
+                        ui.painter().text(
+                            p_rect.center(),
+                            Align2::CENTER_CENTER,
+                            msg,
+                            FontId::proportional(12.5),
+                            TEXT_MUTED,
+                        );
                     }
-                }
+
+                    // Existierende Zensur-Boxen live über dem Vorschaubild zeichnen
+                    let now_t = self.editor.playhead_sec;
+                    for (idx, c) in self.editor.censors.iter().enumerate() {
+                        let visible =
+                            c.full_duration || (now_t >= c.start_sec && now_t <= c.end_sec);
+                        let bx = p_rect.left() + c.x * p_rect.width();
+                        let by = p_rect.top() + c.y * p_rect.height();
+                        let bw = (c.w * p_rect.width()).max(6.0);
+                        let bh = (c.h * p_rect.height()).max(6.0);
+                        let crect = egui::Rect::from_min_size(egui::pos2(bx, by), Vec2::new(bw, bh));
+
+                        let fill = if !visible {
+                            Color32::from_rgba_unmultiplied(245, 158, 11, 20)
+                        } else {
+                            match c.style {
+                                CensorStyle::BlackBox => Color32::from_rgba_unmultiplied(10, 12, 16, 235),
+                                CensorStyle::Blur => Color32::from_rgba_unmultiplied(245, 158, 11, 110),
+                                CensorStyle::Pixelate => Color32::from_rgba_unmultiplied(20, 184, 166, 110),
+                            }
+                        };
+                        ui.painter().rect_filled(crect, CornerRadius::same(2), fill);
+                        ui.painter().rect_stroke(
+                            crect,
+                            CornerRadius::same(2),
+                            Stroke::new(
+                                if visible { 1.6 } else { 1.0 },
+                                if visible { PAUSE_AMBER } else { TEXT_MUTED },
+                            ),
+                            egui::StrokeKind::Inside,
+                        );
+                        ui.painter().text(
+                            crect.center(),
+                            Align2::CENTER_CENTER,
+                            format!("#{} {}", idx + 1, c.style.short_label()),
+                            FontId::proportional(10.5),
+                            Color32::WHITE,
+                        );
+                    }
+
+                    // Maus-Drag direkt über der Vorschau -> neue Zensur-Box aufziehen!
+                    if p_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                    }
+                    if p_resp.drag_started() {
+                        self.editor.censor_drag_start = p_resp.interact_pointer_pos();
+                        self.editor.censor_drag_cur = self.editor.censor_drag_start;
+                    }
+                    if p_resp.dragged() {
+                        if let Some(pos) = p_resp.interact_pointer_pos() {
+                            self.editor.censor_drag_cur = Some(pos);
+                        }
+                    }
+                    if let (Some(a), Some(b)) =
+                        (self.editor.censor_drag_start, self.editor.censor_drag_cur)
+                    {
+                        let sel = egui::Rect::from_two_pos(a, b).intersect(p_rect);
+                        ui.painter().rect_filled(
+                            sel,
+                            CornerRadius::same(2),
+                            Color32::from_rgba_unmultiplied(245, 158, 11, 80),
+                        );
+                        ui.painter().rect_stroke(
+                            sel,
+                            CornerRadius::same(2),
+                            Stroke::new(1.5, PAUSE_AMBER),
+                            egui::StrokeKind::Inside,
+                        );
+                        if p_resp.drag_stopped() {
+                            if sel.width() >= 10.0 && sel.height() >= 10.0 {
+                                self.editor.censors.push(CensorRegion {
+                                    x: (sel.left() - p_rect.left()) / p_rect.width(),
+                                    y: (sel.top() - p_rect.top()) / p_rect.height(),
+                                    w: sel.width() / p_rect.width(),
+                                    h: sel.height() / p_rect.height(),
+                                    start_sec: self.editor.playhead_sec,
+                                    end_sec: (self.editor.playhead_sec + 4.0)
+                                        .min(self.editor.duration_sec),
+                                    full_duration: true,
+                                    style: self.editor.new_censor_style,
+                                });
+                                self.editor.inspector_tab = EditorInspectorTab::Zensur;
+                            }
+                            self.editor.censor_drag_start = None;
+                            self.editor.censor_drag_cur = None;
+                        }
+                    }
+
+                    ui.painter().rect_stroke(
+                        p_rect,
+                        CornerRadius::same(6),
+                        Stroke::new(1.0, BORDER_SUBTLE),
+                        egui::StrokeKind::Inside,
+                    );
+
+                    ui.add_space(5.0);
+                    // Transport-Leiste unter der Vorschau
+                    ui.horizontal(|ui| {
+                        let play_lbl = if self.editor.playing { "⏸" } else { "▶" };
+                        if ui
+                            .button(RichText::new(play_lbl).strong())
+                            .on_hover_text("Vorschau abspielen / pausieren")
+                            .clicked()
+                        {
+                            self.editor.playing = !self.editor.playing;
+                            self.editor.last_play_tick = Instant::now();
+                        }
+                        if ui.button("◀ -1s").clicked() {
+                            self.editor.playing = false;
+                            let t = self.editor.playhead_sec - 1.0;
+                            self.editor.request_preview_at(t);
+                        }
+                        if ui.button("+1s ▶").clicked() {
+                            self.editor.playing = false;
+                            let t = self.editor.playhead_sec + 1.0;
+                            self.editor.request_preview_at(t);
+                        }
+                        ui.add_space(4.0);
+                        if ui
+                            .button("[ Start")
+                            .on_hover_text("Schnitt-Start auf aktuelle Position setzen")
+                            .clicked()
+                        {
+                            self.editor.start_sec = self
+                                .editor
+                                .playhead_sec
+                                .min((self.editor.end_sec - 0.1).max(0.0));
+                        }
+                        if ui
+                            .button("Ende ]")
+                            .on_hover_text("Schnitt-Ende auf aktuelle Position setzen")
+                            .clicked()
+                        {
+                            self.editor.end_sec = self
+                                .editor
+                                .playhead_sec
+                                .max((self.editor.start_sec + 0.1).min(self.editor.duration_sec));
+                        }
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "{} / {}",
+                                format_sec_short(self.editor.playhead_sec),
+                                format_sec_short(self.editor.duration_sec)
+                            ))
+                            .monospace()
+                            .size(11.5)
+                            .color(TEXT_PRIMARY),
+                        );
+                    });
+                });
+
+                ui.add_space(10.0);
+
+                // --- Rechte Spalte: Inspector (Zensur & Tonspur) ---
+                Frame::default()
+                    .fill(BG_CARD)
+                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width().max(220.0));
+                        ui.set_min_height(236.0);
+
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(
+                                &mut self.editor.inspector_tab,
+                                EditorInspectorTab::Zensur,
+                                format!("Zensieren ({})", self.editor.censors.len()),
+                            );
+                            ui.selectable_value(
+                                &mut self.editor.inspector_tab,
+                                EditorInspectorTab::Tonspur,
+                                "Tonspur & Audio",
+                            );
+                        });
+                        ui.separator();
+
+                        match self.editor.inspector_tab {
+                            EditorInspectorTab::Zensur => {
+                                ui.label(
+                                    RichText::new(
+                                        "Ziehe mit der Maus ein Rechteck direkt im Videobild auf.",
+                                    )
+                                    .size(11.5)
+                                    .color(TEXT_MUTED),
+                                );
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Stil:").size(12.0));
+                                    for st in CensorStyle::ALL {
+                                        ui.selectable_value(
+                                            &mut self.editor.new_censor_style,
+                                            st,
+                                            st.short_label(),
+                                        );
+                                    }
+                                });
+                                ui.add_space(6.0);
+
+                                let mut remove_idx: Option<usize> = None;
+                                let dur = self.editor.duration_sec.max(0.2);
+                                let ph = self.editor.playhead_sec;
+                                ScrollArea::vertical()
+                                    .id_salt("censor_list_scroll")
+                                    .max_height(145.0)
+                                    .show(ui, |ui| {
+                                        if self.editor.censors.is_empty() {
+                                            ui.label(
+                                                RichText::new("Noch keine Zensur-Bereiche.")
+                                                    .size(11.5)
+                                                    .color(TEXT_MUTED),
+                                            );
+                                        }
+                                        for (i, c) in self.editor.censors.iter_mut().enumerate() {
+                                            Frame::default()
+                                                .fill(BG_WINDOW)
+                                                .corner_radius(CornerRadius::same(5))
+                                                .inner_margin(Margin::same(6))
+                                                .show(ui, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            RichText::new(format!("#{}", i + 1))
+                                                                .strong()
+                                                                .color(PAUSE_AMBER),
+                                                        );
+                                                        egui::ComboBox::from_id_salt(("cs_st", i))
+                                                            .selected_text(c.style.short_label())
+                                                            .width(72.0)
+                                                            .show_ui(ui, |ui| {
+                                                                for st in CensorStyle::ALL {
+                                                                    ui.selectable_value(
+                                                                        &mut c.style,
+                                                                        st,
+                                                                        st.label(),
+                                                                    );
+                                                                }
+                                                            });
+                                                        ui.checkbox(
+                                                            &mut c.full_duration,
+                                                            "Ganzes Video",
+                                                        );
+                                                        if ui.button("×").clicked() {
+                                                            remove_idx = Some(i);
+                                                        }
+                                                    });
+                                                    if !c.full_duration {
+                                                        ui.horizontal(|ui| {
+                                                            ui.label(
+                                                                RichText::new("Von:").size(11.0),
+                                                            );
+                                                            ui.add(
+                                                                egui::DragValue::new(
+                                                                    &mut c.start_sec,
+                                                                )
+                                                                .speed(0.1)
+                                                                .range(0.0..=dur),
+                                                            );
+                                                            if ui.small_button("Jetzt").clicked() {
+                                                                c.start_sec = ph;
+                                                            }
+                                                            ui.label(
+                                                                RichText::new("Bis:").size(11.0),
+                                                            );
+                                                            ui.add(
+                                                                egui::DragValue::new(
+                                                                    &mut c.end_sec,
+                                                                )
+                                                                .speed(0.1)
+                                                                .range(0.0..=dur),
+                                                            );
+                                                            if ui.small_button("Jetzt").clicked() {
+                                                                c.end_sec = ph;
+                                                            }
+                                                        });
+                                                    }
+                                                });
+                                            ui.add_space(4.0);
+                                        }
+                                    });
+                                if let Some(idx) = remove_idx {
+                                    self.editor.censors.remove(idx);
+                                }
+                            }
+                            EditorInspectorTab::Tonspur => {
+                                egui::ComboBox::from_id_salt("editor_audio_mode")
+                                    .selected_text(self.editor.audio_mode.label())
+                                    .width(235.0)
+                                    .show_ui(ui, |ui| {
+                                        for m in [
+                                            AudioMixMode::KeepOriginal,
+                                            AudioMixMode::MuteOriginal,
+                                            AudioMixMode::MixExtra,
+                                            AudioMixMode::ReplaceWithExtra,
+                                        ] {
+                                            ui.selectable_value(
+                                                &mut self.editor.audio_mode,
+                                                m,
+                                                m.label(),
+                                            );
+                                        }
+                                    });
+
+                                ui.add_space(8.0);
+                                if matches!(
+                                    self.editor.audio_mode,
+                                    AudioMixMode::KeepOriginal | AudioMixMode::MixExtra
+                                ) {
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut self.editor.original_volume_pct,
+                                            0..=200,
+                                        )
+                                        .text("Originalton (%)"),
+                                    );
+                                }
+
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    if ui.button("🎵 Tonspur wählen (.mp3/.wav)...").clicked() {
+                                        pick_audio = true;
+                                    }
+                                    if self.editor.extra_audio_path.is_some()
+                                        && ui.button("×").clicked()
+                                    {
+                                        self.editor.extra_audio_path = None;
+                                        self.editor.extra_waveform.clear();
+                                        self.editor.audio_mode = AudioMixMode::KeepOriginal;
+                                    }
+                                });
+                                if let Some(ref ap) = self.editor.extra_audio_path {
+                                    ui.label(
+                                        RichText::new(display_name(ap))
+                                            .size(11.5)
+                                            .color(PAUSE_AMBER),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut self.editor.extra_volume_pct,
+                                            0..=200,
+                                        )
+                                        .text("Zusatzton (%)"),
+                                    );
+                                }
+                            }
+                        }
+                    });
+            });
+
+            ui.add_space(8.0);
+
+            // 3) Zoombare & Scrollbare Multi-Track-Timeline (Zeitleiste + Filmstreifen + Audio-Wellenform)
+            Frame::default()
+                .fill(BG_CARD)
+                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(7))
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+
+                    // Timeline-Steuerleiste (Schnittbereich + Zoom-Buttons)
+                    ui.horizontal(|ui| {
+                        let cut_len = (self.editor.end_sec - self.editor.start_sec).max(0.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Schnitt: {} → {}  (Dauer: {})",
+                                format_sec_short(self.editor.start_sec),
+                                format_sec_short(self.editor.end_sec),
+                                format_sec_short(cut_len)
+                            ))
+                            .size(12.0)
+                            .strong()
+                            .color(ACCENT_BLUE),
+                        );
+                        if ui.small_button("Zurücksetzen").clicked() {
+                            self.editor.start_sec = 0.0;
+                            self.editor.end_sec = self.editor.duration_sec;
+                        }
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("100%").clicked() {
+                                self.editor.zoom = 1.0;
+                            }
+                            if ui.small_button("+").clicked() {
+                                self.editor.zoom = (self.editor.zoom * 1.4).clamp(1.0, 20.0);
+                            }
+                            ui.label(
+                                RichText::new(format!("Zoom: {:.1}×", self.editor.zoom))
+                                    .size(11.5)
+                                    .color(TEXT_MUTED),
+                            );
+                            if ui.small_button("-").clicked() {
+                                self.editor.zoom = (self.editor.zoom / 1.4).clamp(1.0, 20.0);
+                            }
+                            ui.label(
+                                RichText::new("(Mausrad = Zoom)")
+                                    .size(10.5)
+                                    .color(TEXT_MUTED),
+                            );
+                        });
+                    });
+
+                    ui.add_space(4.0);
+
+                    let viewport_w = ui.available_width().max(320.0);
+                    let total_w = (viewport_w * self.editor.zoom).max(viewport_w);
+                    let has_extra_track = self.editor.extra_audio_path.is_some();
+                    let ruler_h = 20.0_f32;
+                    let video_h = 46.0_f32;
+                    let audio_h = 44.0_f32;
+                    let extra_h = if has_extra_track { 34.0_f32 } else { 0.0 };
+                    let track_gap = 4.0_f32;
+                    let total_h = ruler_h
+                        + track_gap
+                        + video_h
+                        + track_gap
+                        + audio_h
+                        + if has_extra_track {
+                            track_gap + extra_h
+                        } else {
+                            0.0
+                        };
+
+                    let mut next_playhead: Option<f64> = None;
+
+                    ScrollArea::horizontal()
+                        .id_salt("timeline_h_scroll")
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            let (tl_rect, tl_resp) = ui.allocate_exact_size(
+                                Vec2::new(total_w, total_h),
+                                Sense::click_and_drag(),
+                            );
+
+                            // Mausrad über Timeline -> hinein- & herauszoomen!
+                            if tl_resp.hovered() {
+                                let scroll_y = ui.input(|i| i.raw_scroll_delta.y);
+                                if scroll_y.abs() > 0.5 {
+                                    let factor = if scroll_y > 0.0 { 1.18 } else { 1.0 / 1.18 };
+                                    self.editor.zoom =
+                                        (self.editor.zoom * factor).clamp(1.0, 20.0);
+                                }
+                            }
+
+                            let dur = self.editor.duration_sec.max(0.1);
+                            let sec_to_x = |s: f64| -> f32 {
+                                tl_rect.left()
+                                    + ((s / dur).clamp(0.0, 1.0) as f32) * tl_rect.width()
+                            };
+                            let x_to_sec = |x: f32| -> f64 {
+                                (((x - tl_rect.left()) / tl_rect.width()).clamp(0.0, 1.0) as f64)
+                                    * dur
+                            };
+
+                            let start_x = sec_to_x(self.editor.start_sec);
+                            let end_x = sec_to_x(self.editor.end_sec);
+
+                            // 1) Zeitleiste (Ruler)
+                            let ruler_rect = egui::Rect::from_min_size(
+                                tl_rect.min,
+                                Vec2::new(tl_rect.width(), ruler_h),
+                            );
+                            ui.painter().rect_filled(
+                                ruler_rect,
+                                CornerRadius::same(3),
+                                Color32::from_rgb(18, 22, 29),
+                            );
+
+                            let px_per_sec = tl_rect.width() as f64 / dur;
+                            let step = if px_per_sec > 180.0 {
+                                0.5
+                            } else if px_per_sec > 75.0 {
+                                1.0
+                            } else if px_per_sec > 35.0 {
+                                2.0
+                            } else if px_per_sec > 14.0 {
+                                5.0
+                            } else if px_per_sec > 6.0 {
+                                10.0
+                            } else {
+                                30.0
+                            };
+                            let mut t = 0.0_f64;
+                            while t <= dur + 0.001 {
+                                let x = sec_to_x(t);
+                                ui.painter().line_segment(
+                                    [
+                                        egui::pos2(x, ruler_rect.bottom() - 6.0),
+                                        egui::pos2(x, ruler_rect.bottom()),
+                                    ],
+                                    Stroke::new(1.0, TEXT_MUTED),
+                                );
+                                ui.painter().text(
+                                    egui::pos2(x + 3.0, ruler_rect.top() + 3.0),
+                                    Align2::LEFT_TOP,
+                                    format_sec_short(t),
+                                    FontId::proportional(10.0),
+                                    TEXT_MUTED,
+                                );
+                                t += step;
+                            }
+
+                            // 2) Spur 1: Video-Filmstreifen (Thumbnails)
+                            let vid_rect = egui::Rect::from_min_size(
+                                egui::pos2(tl_rect.left(), ruler_rect.bottom() + track_gap),
+                                Vec2::new(tl_rect.width(), video_h),
+                            );
+                            ui.painter().rect_filled(
+                                vid_rect,
+                                CornerRadius::same(4),
+                                Color32::from_rgb(20, 25, 34),
+                            );
+                            if !self.editor.thumb_textures.is_empty() {
+                                let uv = egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                );
+                                let count = self.editor.thumb_textures.len();
+                                let tile_w = vid_rect.width() / count as f32;
+                                for (i, tex) in self.editor.thumb_textures.iter().enumerate() {
+                                    let tr = egui::Rect::from_min_size(
+                                        egui::pos2(vid_rect.left() + i as f32 * tile_w, vid_rect.top()),
+                                        Vec2::new(tile_w, vid_rect.height()),
+                                    );
+                                    ui.painter().image(tex.id(), tr, uv, Color32::WHITE);
+                                }
+                            } else {
+                                ui.painter().text(
+                                    vid_rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    "Video-Filmstreifen wird erzeugt...",
+                                    FontId::proportional(11.5),
+                                    TEXT_MUTED,
+                                );
+                            }
+
+                            // Zensur-Zeitbalken auf der Videospur
+                            for c in &self.editor.censors {
+                                let cs = if c.full_duration { 0.0 } else { c.start_sec };
+                                let ce = if c.full_duration { dur } else { c.end_sec };
+                                let cx0 = sec_to_x(cs);
+                                let cx1 = sec_to_x(ce).max(cx0 + 4.0);
+                                let bar = egui::Rect::from_min_max(
+                                    egui::pos2(cx0, vid_rect.bottom() - 6.0),
+                                    egui::pos2(cx1, vid_rect.bottom() - 1.0),
+                                );
+                                ui.painter()
+                                    .rect_filled(bar, CornerRadius::same(2), PAUSE_AMBER);
+                            }
+
+                            // 3) Spur 2: Echte Audio-Wellenform (Originalton)
+                            let aud_rect = egui::Rect::from_min_size(
+                                egui::pos2(tl_rect.left(), vid_rect.bottom() + track_gap),
+                                Vec2::new(tl_rect.width(), audio_h),
+                            );
+                            ui.painter().rect_filled(
+                                aud_rect,
+                                CornerRadius::same(4),
+                                Color32::from_rgb(16, 22, 28),
+                            );
+                            let muted_orig = matches!(
+                                self.editor.audio_mode,
+                                AudioMixMode::MuteOriginal | AudioMixMode::ReplaceWithExtra
+                            );
+                            if !self.editor.waveform.is_empty() {
+                                let wf_col = if muted_orig {
+                                    Color32::from_rgb(70, 78, 90)
+                                } else {
+                                    ACCENT_BLUE
+                                };
+                                draw_waveform_bars(ui.painter(), aud_rect, &self.editor.waveform, wf_col);
+                            } else {
+                                ui.painter().text(
+                                    aud_rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    if self.editor.has_audio {
+                                        "Audio-Wellenform wird analysiert..."
+                                    } else {
+                                        "Keine Original-Tonspur im Video"
+                                    },
+                                    FontId::proportional(11.0),
+                                    TEXT_MUTED,
+                                );
+                            }
+                            ui.painter().text(
+                                egui::pos2(aud_rect.left() + 6.0, aud_rect.top() + 3.0),
+                                Align2::LEFT_TOP,
+                                if muted_orig {
+                                    "Originalton (stumm)"
+                                } else {
+                                    "Originalton"
+                                },
+                                FontId::proportional(10.0),
+                                Color32::from_rgba_unmultiplied(230, 236, 244, 180),
+                            );
+
+                            // 4) Spur 3 (optional): Zusatz-Tonspur-Wellenform
+                            let mut bottom_y = aud_rect.bottom();
+                            if has_extra_track {
+                                let ext_rect = egui::Rect::from_min_size(
+                                    egui::pos2(tl_rect.left(), aud_rect.bottom() + track_gap),
+                                    Vec2::new(tl_rect.width(), extra_h),
+                                );
+                                bottom_y = ext_rect.bottom();
+                                ui.painter().rect_filled(
+                                    ext_rect,
+                                    CornerRadius::same(4),
+                                    Color32::from_rgb(24, 21, 16),
+                                );
+                                if !self.editor.extra_waveform.is_empty() {
+                                    draw_waveform_bars(
+                                        ui.painter(),
+                                        ext_rect,
+                                        &self.editor.extra_waveform,
+                                        PAUSE_AMBER,
+                                    );
+                                }
+                                if let Some(ref ap) = self.editor.extra_audio_path {
+                                    ui.painter().text(
+                                        egui::pos2(ext_rect.left() + 6.0, ext_rect.top() + 3.0),
+                                        Align2::LEFT_TOP,
+                                        format!("Zusatzton: {}", display_name(ap)),
+                                        FontId::proportional(10.0),
+                                        PAUSE_AMBER,
+                                    );
+                                }
+                            }
+
+                            // Abgedunkelte Bereiche außerhalb des Schnittfensters [Start .. Ende]
+                            let tracks_top = vid_rect.top();
+                            let dim = Color32::from_black_alpha(150);
+                            if start_x > tl_rect.left() {
+                                ui.painter().rect_filled(
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(tl_rect.left(), tracks_top),
+                                        egui::pos2(start_x, bottom_y),
+                                    ),
+                                    CornerRadius::ZERO,
+                                    dim,
+                                );
+                            }
+                            if end_x < tl_rect.right() {
+                                ui.painter().rect_filled(
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(end_x, tracks_top),
+                                        egui::pos2(tl_rect.right(), bottom_y),
+                                    ),
+                                    CornerRadius::ZERO,
+                                    dim,
+                                );
+                            }
+
+                            // Ziehbare Start- & Ende-Griffe (Türkis)
+                            for hx in [start_x, end_x] {
+                                let handle = egui::Rect::from_min_max(
+                                    egui::pos2(hx - 4.0, tracks_top),
+                                    egui::pos2(hx + 4.0, bottom_y),
+                                );
+                                ui.painter().rect_filled(
+                                    handle,
+                                    CornerRadius::same(2),
+                                    ACCENT_BLUE,
+                                );
+                            }
+
+                            // Roter Playhead über alle Spuren
+                            let ph_x = sec_to_x(self.editor.playhead_sec);
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(ph_x, ruler_rect.top()),
+                                    egui::pos2(ph_x, bottom_y),
+                                ],
+                                Stroke::new(2.0, REC_RED),
+                            );
+                            let head = egui::Rect::from_center_size(
+                                egui::pos2(ph_x, ruler_rect.top() + 5.0),
+                                Vec2::new(10.0, 10.0),
+                            );
+                            ui.painter()
+                                .rect_filled(head, CornerRadius::same(2), REC_RED);
+
+                            // Interaktion: Klick / Ziehen für Trim-Griffe oder Playhead
+                            if let Some(hover_pos) = tl_resp.hover_pos() {
+                                if (hover_pos.x - start_x).abs() <= 8.0
+                                    || (hover_pos.x - end_x).abs() <= 8.0
+                                {
+                                    ui.ctx()
+                                        .set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                                }
+                            }
+                            if tl_resp.drag_started() || tl_resp.clicked() {
+                                if let Some(pos) = tl_resp.interact_pointer_pos() {
+                                    self.editor.playing = false;
+                                    if (pos.x - start_x).abs() <= 9.0 && pos.y >= tracks_top {
+                                        self.editor.timeline_drag = TimelineDragKind::TrimStart;
+                                    } else if (pos.x - end_x).abs() <= 9.0 && pos.y >= tracks_top {
+                                        self.editor.timeline_drag = TimelineDragKind::TrimEnd;
+                                    } else {
+                                        self.editor.timeline_drag = TimelineDragKind::Playhead;
+                                        next_playhead = Some(x_to_sec(pos.x));
+                                    }
+                                }
+                            }
+                            if tl_resp.dragged() {
+                                if let Some(pos) = tl_resp.interact_pointer_pos() {
+                                    let sec = x_to_sec(pos.x);
+                                    match self.editor.timeline_drag {
+                                        TimelineDragKind::TrimStart => {
+                                            self.editor.start_sec =
+                                                sec.clamp(0.0, (self.editor.end_sec - 0.1).max(0.0));
+                                            next_playhead = Some(self.editor.start_sec);
+                                        }
+                                        TimelineDragKind::TrimEnd => {
+                                            self.editor.end_sec = sec.clamp(
+                                                (self.editor.start_sec + 0.1).min(dur),
+                                                dur,
+                                            );
+                                            next_playhead = Some(self.editor.end_sec);
+                                        }
+                                        TimelineDragKind::Playhead => {
+                                            next_playhead = Some(sec);
+                                        }
+                                        TimelineDragKind::None => {}
+                                    }
+                                }
+                            }
+                            if tl_resp.drag_stopped() {
+                                self.editor.timeline_drag = TimelineDragKind::None;
+                            }
+                        });
+
+                    if let Some(ph) = next_playhead {
+                        self.editor.request_preview_at(ph);
+                    }
+                });
+        }
+
+        if pick_video {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_directory(&self.output_dir)
+                .add_filter("Video", &["mp4", "mkv", "webm", "mov", "avi"])
+                .pick_file()
+            {
+                self.editor.load_file(path);
             }
         }
+        if pick_audio {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_directory(&self.output_dir)
+                .add_filter("Audio", &["mp3", "wav", "m4a", "ogg", "flac"])
+                .pick_file()
+            {
+                self.editor.extra_audio_path = Some(path.clone());
+                self.editor.extra_waveform.clear();
+                if matches!(
+                    self.editor.audio_mode,
+                    AudioMixMode::KeepOriginal | AudioMixMode::MuteOriginal
+                ) {
+                    self.editor.audio_mode = AudioMixMode::MixExtra;
+                }
+                spawn_extra_waveform(path, Arc::clone(&self.editor.async_slots));
+            }
+        }
+        if trigger_export {
+            if let Some(ref input_path) = self.editor.path {
+                self.editor.exporting = true;
+                self.set_status("Exportiere bearbeitetes Video...", false);
+                let req = ExportRequest {
+                    input_path: input_path.clone(),
+                    start_sec: self.editor.start_sec,
+                    end_sec: self.editor.end_sec,
+                    duration_sec: self.editor.duration_sec,
+                    video_w: self.editor.video_w,
+                    video_h: self.editor.video_h,
+                    has_original_audio: self.editor.has_audio,
+                    censors: self.editor.censors.clone(),
+                    audio_mode: self.editor.audio_mode,
+                    original_volume_pct: self.editor.original_volume_pct,
+                    extra_audio_path: self.editor.extra_audio_path.clone(),
+                    extra_volume_pct: self.editor.extra_volume_pct,
+                };
+                spawn_export(req, Arc::clone(&self.editor.async_slots));
+            }
+        }
+    }
+
+    fn render_modals(&mut self, ctx: &egui::Context) {
 
         // 2. Rechteck-Bereich Modal
         if self.show_region_modal {
@@ -4022,6 +5175,7 @@ impl eframe::App for ScreencraftApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.overlay_bridge.heartbeat();
         self.handle_overlay_events();
+        self.poll_video_editor_async(ctx);
         self.sync_overlay_snapshot();
         self.sync_border_overlay();
 
@@ -4066,7 +5220,7 @@ impl eframe::App for ScreencraftApp {
             } else {
                 ctx.request_repaint_after(Duration::from_millis(80));
             }
-        } else if !self.toolbar_collapsed {
+        } else {
             // Live-Audiopegel (Mikrofon & Lautsprecher) auch im Leerlauf flüssig aktualisieren
             ctx.request_repaint_after(Duration::from_millis(75));
         }
@@ -4075,21 +5229,29 @@ impl eframe::App for ScreencraftApp {
         self.render_action_toolbar(ctx);
         self.render_monitor_strip(ctx);
         self.render_footer_bar(ctx);
-        self.render_sidebar(ctx);
 
-        egui::CentralPanel::default()
-            .frame(
-                Frame::default()
-                    .fill(BG_PANEL)
-                    .inner_margin(Margin::same(12)),
-            )
-            .show(ctx, |ui| match self.page {
-                SidebarPage::Start => self.render_start_page(ui),
-                SidebarPage::Allgemein => self.render_general_page(ui),
-                SidebarPage::Video => self.render_video_page(ui),
-                SidebarPage::Bild => self.render_image_page(ui),
-                SidebarPage::Ueber => self.render_about_page(ui),
-            });
+        if self.body_collapsed {
+            egui::CentralPanel::default()
+                .frame(Frame::default().fill(BG_WINDOW).inner_margin(Margin::ZERO))
+                .show(ctx, |_ui| {});
+        } else {
+            self.render_sidebar(ctx);
+
+            egui::CentralPanel::default()
+                .frame(
+                    Frame::default()
+                        .fill(BG_PANEL)
+                        .inner_margin(Margin::same(12)),
+                )
+                .show(ctx, |ui| match self.page {
+                    SidebarPage::Start => self.render_start_page(ui),
+                    SidebarPage::Schnitt => self.render_video_editor_page(ui),
+                    SidebarPage::Allgemein => self.render_general_page(ui),
+                    SidebarPage::Video => self.render_video_page(ui),
+                    SidebarPage::Bild => self.render_image_page(ui),
+                    SidebarPage::Ueber => self.render_about_page(ui),
+                });
+        }
 
         self.render_modals(ctx);
     }
@@ -4503,6 +5665,37 @@ fn apply_dark_theme(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
 }
 
+fn draw_waveform_bars(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    bins: &[f32],
+    color: Color32,
+) {
+    if bins.is_empty() || rect.width() <= 2.0 {
+        return;
+    }
+    let mid_y = rect.center().y;
+    let max_half = (rect.height() * 0.44).max(2.0);
+    let step = rect.width() / bins.len() as f32;
+    let bar_w = (step * 0.72).clamp(1.0, 4.0);
+    for (i, &v) in bins.iter().enumerate() {
+        let h = (v * max_half).max(1.0);
+        let cx = rect.left() + (i as f32 + 0.5) * step;
+        let bar = egui::Rect::from_min_max(
+            egui::pos2(cx - bar_w * 0.5, mid_y - h),
+            egui::pos2(cx + bar_w * 0.5, mid_y + h),
+        );
+        painter.rect_filled(bar, CornerRadius::same(1), color);
+    }
+}
+
+fn format_sec_short(sec: f64) -> String {
+    let clamped = sec.max(0.0);
+    let mins = (clamped / 60.0).floor() as u64;
+    let rem = clamped - (mins as f64 * 60.0);
+    format!("{mins:02}:{rem:04.1}")
+}
+
 fn format_duration(d: Duration) -> String {
     let total = d.as_secs();
     let h = total / 3600;
@@ -4538,8 +5731,8 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([700.0, 590.0])
-            .with_min_inner_size([640.0, 480.0])
+            .with_inner_size([860.0, 640.0])
+            .with_min_inner_size([720.0, 520.0])
             .with_icon(Arc::new(egui::IconData {
                 rgba: icon_bytes,
                 width: 64,

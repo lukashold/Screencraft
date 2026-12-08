@@ -123,7 +123,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: screencraft-unsigned-${{ matrix.arch }}
-          path: dist/Screencraft-Setup-0.2.5-${{ matrix.arch }}.exe
+          path: dist/Screencraft-Setup-0.3.0-${{ matrix.arch }}.exe
 
       - name: Optional SignPath Foundation Signing (Open Source, kostenlos)
         if: steps.sign-cfg.outputs.signpath == 'true'
@@ -173,7 +173,7 @@ jobs:
           $manifest = (Get-Content "packaging\msix\AppxManifest.xml" -Raw) `
             -replace "__MSIX_IDENTITY_NAME__", $idName `
             -replace "__MSIX_PUBLISHER__", $pub `
-            -replace "__MSIX_VERSION__", "0.2.5.0" `
+            -replace "__MSIX_VERSION__", "0.3.0.0" `
             -replace "__MSIX_ARCH__", "${{ matrix.arch }}"
           Set-Content -Path "$stage\AppxManifest.xml" -Value $manifest -Encoding UTF8
 
@@ -181,7 +181,7 @@ jobs:
             Where-Object { $_.FullName -like "*\x64\makeappx.exe" } |
             Sort-Object FullName -Descending | Select-Object -First 1
           if (-not $makeappx) { throw "makeappx.exe not found" }
-          & $makeappx.FullName pack /d $stage /p "dist\Screencraft-0.2.5-${{ matrix.arch }}.msix" /o
+          & $makeappx.FullName pack /d $stage /p "dist\Screencraft-0.3.0-${{ matrix.arch }}.msix" /o
 
       - name: Upload Windows Installer & MSIX (${{ matrix.arch }})
         uses: actions/upload-artifact@v4
@@ -229,8 +229,8 @@ jobs:
             <key>CFBundleDisplayName</key><string>Screencraft</string>
             <key>CFBundleExecutable</key><string>screencraft</string>
             <key>CFBundleIdentifier</key><string>io.github.lukashold.screencraft</string>
-            <key>CFBundleVersion</key><string>0.2.5</string>
-            <key>CFBundleShortVersionString</key><string>0.2.5</string>
+            <key>CFBundleVersion</key><string>0.3.0</string>
+            <key>CFBundleShortVersionString</key><string>0.3.0</string>
             <key>CFBundlePackageType</key><string>APPL</string>
             <key>NSHighResolutionCapable</key><true/>
             <key>NSMicrophoneUsageDescription</key><string>Screencraft benötigt Zugriff auf das Mikrofon für Sprach- und Bildschirmaufnahmen.</string>
@@ -239,12 +239,12 @@ jobs:
           </dict></plist>
           EOF
           ln -s /Applications dist/dmg/Applications
-          hdiutil create -volname "Screencraft" -srcfolder dist/dmg -ov -format UDZO dist/Screencraft-0.2.5-macOS-${{ matrix.arch }}.dmg
+          hdiutil create -volname "Screencraft" -srcfolder dist/dmg -ov -format UDZO dist/Screencraft-0.3.0-macOS-${{ matrix.arch }}.dmg
       - name: Upload macOS DMG Installer (${{ matrix.arch }})
         uses: actions/upload-artifact@v4
         with:
           name: screencraft-macos-${{ matrix.arch }}
-          path: dist/Screencraft-0.2.5-macOS-${{ matrix.arch }}.dmg
+          path: dist/Screencraft-0.3.0-macOS-${{ matrix.arch }}.dmg
 
   build-linux:
     name: Linux Debian/Ubuntu Installer (.deb)
@@ -267,14 +267,14 @@ jobs:
         run: cargo build --release
       - name: Build Debian/Ubuntu .deb Installer
         run: |
-          PKG=dist/screencraft_0.2.5_amd64
+          PKG=dist/screencraft_0.3.0_amd64
           mkdir -p "$PKG/DEBIAN" "$PKG/usr/bin" "$PKG/usr/share/applications" "$PKG/usr/share/icons/hicolor/256x256/apps"
           cp target/release/screencraft "$PKG/usr/bin/screencraft"
           chmod 755 "$PKG/usr/bin/screencraft"
           cp assets/icon.png "$PKG/usr/share/icons/hicolor/256x256/apps/screencraft.png"
           cat > "$PKG/DEBIAN/control" << 'EOF'
           Package: screencraft
-          Version: 0.2.5
+          Version: 0.3.0
           Section: video
           Priority: optional
           Architecture: amd64
@@ -299,7 +299,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: screencraft-linux-deb
-          path: dist/screencraft_0.2.5_amd64.deb
+          path: dist/screencraft_0.3.0_amd64.deb
 
   release:
     name: Publish GitHub Release

@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -395,6 +395,61 @@ fn ffmpeg_has_encoder(encoder: &str) -> bool {
     String::from_utf8_lossy(&output.stdout).contains(encoder)
 }
 
+/// Prüft mit einem 1-Frame-Test (~30–60 ms), ob der Encoder auf DIESER Hardware wirklich funktioniert
+/// (verhindert z. B., dass `hevc_nvenc` auf PCs ohne NVIDIA-GPU angeboten wird).
+fn ffmpeg_encoder_works(encoder: &str) -> bool {
+    let Ok(mut cmd) = ffmpeg_command() else {
+        return false;
+    };
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=256x256:d=0.04",
+        "-frames:v",
+        "1",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:v",
+        encoder,
+        "-f",
+        "null",
+        "-",
+    ])
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    cmd.status().map(|s| s.success()).unwrap_or(false)
+}
+
+fn nvenc_hardware_supported() -> bool {
+    static NVENC_OK: OnceLock<bool> = OnceLock::new();
+    *NVENC_OK.get_or_init(|| ffmpeg_encoder_works("hevc_nvenc"))
+}
+
+/// Ermittelt einmalig beim Start die Video-Codecs, die auf diesem Computer tatsächlich unterstützt werden.
+pub fn detect_supported_codecs() -> &'static [VideoCodec] {
+    static SUPPORTED: OnceLock<Vec<VideoCodec>> = OnceLock::new();
+    SUPPORTED.get_or_init(|| {
+        let mut list = Vec::new();
+        if ffmpeg_encoder_works("libx265") {
+            list.push(VideoCodec::HevcCpu);
+        }
+        if nvenc_hardware_supported() {
+            list.push(VideoCodec::HevcNvenc);
+        }
+        if ffmpeg_encoder_works("libsvtav1") || ffmpeg_encoder_works("libaom-av1") {
+            list.push(VideoCodec::Av1Cpu);
+        }
+        if ffmpeg_encoder_works("libx264") || list.is_empty() {
+            list.push(VideoCodec::H264Cpu);
+        }
+        list
+    })
+}
+
 pub fn detect_monitors() -> Vec<MonitorInfo> {
     let Ok(monitors) = xcap::Monitor::all() else {
         return vec![MonitorInfo {
@@ -585,19 +640,80 @@ pub fn take_screenshot_area(
         Local::now().format("%Y-%m-%d %H-%M-%S-%3f"),
         format.ext()
     );
-    let out_path = output_dir.join(filename);
+    let mut out_path = output_dir.join(filename);
 
-    if let Some(reg) = region {
+    let final_img = if let Some(reg) = region {
         let img_w = image.width();
         let img_h = image.height();
         let x = reg.x.min(img_w.saturating_sub(2));
         let y = reg.y.min(img_h.saturating_sub(2));
         let w = reg.width.max(2).min(img_w.saturating_sub(x));
         let h = reg.height.max(2).min(img_h.saturating_sub(y));
-        let cropped = xcap::image::imageops::crop_imm(&image, x, y, w, h).to_image();
-        cropped.save(&out_path).map_err(|e| e.to_string())?;
+        xcap::image::imageops::crop_imm(&image, x, y, w, h).to_image()
     } else {
-        image.save(&out_path).map_err(|e| e.to_string())?;
+        image
+    };
+
+    match format {
+        ShotFormat::Png => {
+            final_img.save(&out_path).map_err(|e| e.to_string())?;
+        }
+        ShotFormat::Jpg => {
+            xcap::image::DynamicImage::ImageRgba8(final_img)
+                .to_rgb8()
+                .save(&out_path)
+                .map_err(|e| e.to_string())?;
+        }
+        ShotFormat::WebP => {
+            // xcap's eingebettetes `image`-Crate kompiliert ohne WebP-Encoder -> gebündeltes FFmpeg (libwebp) nutzen
+            if let Ok(mut cmd) = ffmpeg_command() {
+                let size_arg = format!("{}x{}", final_img.width(), final_img.height());
+                cmd.args([
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "rgba",
+                    "-video_size",
+                    &size_arg,
+                    "-i",
+                    "pipe:0",
+                    "-frames:v",
+                    "1",
+                    "-c:v",
+                    "libwebp",
+                    "-quality",
+                    "88",
+                ])
+                .arg(&out_path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+
+                let mut child = cmd
+                    .spawn()
+                    .map_err(|e| format!("WebP-Export fehlgeschlagen: {e}"))?;
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin
+                        .write_all(&final_img.into_raw())
+                        .map_err(|e| format!("WebP-Bilddaten konnten nicht geschrieben werden: {e}"))?;
+                }
+                let out = child
+                    .wait_with_output()
+                    .map_err(|e| format!("WebP-Export abgebrochen: {e}"))?;
+                if !out.status.success() {
+                    let err = String::from_utf8_lossy(&out.stderr);
+                    return Err(format!("WebP-Screenshot fehlgeschlagen: {}", err.trim()));
+                }
+            } else {
+                // Fallback auf PNG, falls FFmpeg nicht verfügbar ist
+                out_path.set_extension("png");
+                final_img.save(&out_path).map_err(|e| e.to_string())?;
+            }
+        }
     }
     Ok(out_path)
 }
@@ -619,7 +735,7 @@ fn push_codec_args(cmd: &mut Command, codec: VideoCodec, crf: u32) {
             }
         }
         VideoCodec::HevcNvenc => {
-            if ffmpeg_has_encoder("hevc_nvenc") {
+            if nvenc_hardware_supported() {
                 cmd.args([
                     "-c:v",
                     "hevc_nvenc",
@@ -1206,6 +1322,7 @@ pub fn start_audio_recording(
     })
 }
 
+#[allow(dead_code)]
 pub fn lossless_trim_video(input: &Path, start_sec: f64, end_sec: f64) -> Result<PathBuf, String> {
     if end_sec <= start_sec {
         return Err("Endzeit muss größer als Startzeit sein.".into());
