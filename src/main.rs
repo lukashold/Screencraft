@@ -3753,7 +3753,7 @@ impl ScreencraftApp {
                             crect,
                             CornerRadius::same(2),
                             Stroke::new(
-                                if visible { 1.6 } else { 1.0 },
+                                if visible { 1.6_f32 } else { 1.0_f32 },
                                 if visible { PAUSE_AMBER } else { TEXT_MUTED },
                             ),
                             egui::StrokeKind::Inside,
@@ -3792,7 +3792,7 @@ impl ScreencraftApp {
                         ui.painter().rect_stroke(
                             sel,
                             CornerRadius::same(2),
-                            Stroke::new(1.5, PAUSE_AMBER),
+                            Stroke::new(1.5_f32, PAUSE_AMBER),
                             egui::StrokeKind::Inside,
                         );
                         if p_resp.drag_stopped() {
@@ -3818,7 +3818,7 @@ impl ScreencraftApp {
                     ui.painter().rect_stroke(
                         p_rect,
                         CornerRadius::same(6),
-                        Stroke::new(1.0, BORDER_SUBTLE),
+                        Stroke::new(1.0_f32, BORDER_SUBTLE),
                         egui::StrokeKind::Inside,
                     );
 
@@ -3884,7 +3884,7 @@ impl ScreencraftApp {
                 // --- Rechte Spalte: Inspector (Zensur & Tonspur) ---
                 Frame::default()
                     .fill(BG_CARD)
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                     .corner_radius(CornerRadius::same(7))
                     .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
@@ -4081,7 +4081,7 @@ impl ScreencraftApp {
             // 3) Zoombare & Scrollbare Multi-Track-Timeline (Zeitleiste + Filmstreifen + Audio-Wellenform)
             Frame::default()
                 .fill(BG_CARD)
-                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                 .corner_radius(CornerRadius::same(7))
                 .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
@@ -4217,7 +4217,7 @@ impl ScreencraftApp {
                                         egui::pos2(x, ruler_rect.bottom() - 6.0),
                                         egui::pos2(x, ruler_rect.bottom()),
                                     ],
-                                    Stroke::new(1.0, TEXT_MUTED),
+                                    Stroke::new(1.0_f32, TEXT_MUTED),
                                 );
                                 ui.painter().text(
                                     egui::pos2(x + 3.0, ruler_rect.top() + 3.0),
@@ -4399,7 +4399,7 @@ impl ScreencraftApp {
                                     egui::pos2(ph_x, ruler_rect.top()),
                                     egui::pos2(ph_x, bottom_y),
                                 ],
-                                Stroke::new(2.0, REC_RED),
+                                Stroke::new(2.0_f32, REC_RED),
                             );
                             let head = egui::Rect::from_center_size(
                                 egui::pos2(ph_x, ruler_rect.top() + 5.0),
@@ -4491,11 +4491,11 @@ impl ScreencraftApp {
             }
         }
         if trigger_export {
-            if let Some(ref input_path) = self.editor.path {
+            if let Some(input_path) = self.editor.path.clone() {
                 self.editor.exporting = true;
                 self.set_status("Exportiere bearbeitetes Video...", false);
                 let req = ExportRequest {
-                    input_path: input_path.clone(),
+                    input_path,
                     start_sec: self.editor.start_sec,
                     end_sec: self.editor.end_sec,
                     duration_sec: self.editor.duration_sec,
