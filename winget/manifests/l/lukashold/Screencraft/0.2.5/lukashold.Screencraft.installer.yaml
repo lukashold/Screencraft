@@ -1,0 +1,25 @@
+# Created for submission to microsoft/winget-pkgs
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+
+PackageIdentifier: lukashold.Screencraft
+PackageVersion: 0.2.5
+InstallerLocale: en-US
+Platform:
+  - Windows.Desktop
+MinimumOSVersion: 10.0.19041.0
+InstallerType: inno
+Scope: user
+InstallModes:
+  - interactive
+  - silent
+  - silentWithProgress
+UpgradeBehavior: install
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/lukashold/Screencraft/releases/download/v0.2.5/Screencraft-Setup-0.2.5-x64.exe
+    InstallerSha256: F81F27CFBC4C684E84FBAF200A096DD3B6FAE80B34B46BBCABF01A87562681F2
+  - Architecture: arm64
+    InstallerUrl: https://github.com/lukashold/Screencraft/releases/download/v0.2.5/Screencraft-Setup-0.2.5-arm64.exe
+    InstallerSha256: 6B75EEABAA608FC4F879002EB00763357B7AA7D2D4EDDC446B8CA9A7821DC206
+ManifestType: installer
+ManifestVersion: 1.6.0

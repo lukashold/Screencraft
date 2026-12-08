@@ -1,0 +1,11 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.locale.1.6.0.schema.json
+
+PackageIdentifier: lukashold.Screencraft
+PackageVersion: 0.2.5
+PackageLocale: de-DE
+Publisher: lukashold
+PackageName: Screencraft
+ShortDescription: Schlanker Open-Source Screen-Recorder in Rust mit H.265/HEVC & AV1 Kompression
+Description: Moderner, eigenständiger Open-Source Screen-Recorder in Rust mit integriertem FFmpeg (x64 & ARM64), gleichzeitiger WASAPI-Systemton- & Mikrofon-Aufnahme, Live-Webcam-Vorschau, interaktivem verschieb- & skalierbarem Aufnahmerahmen (REC/Pause/STOP), H.265/HEVC, NVENC & AV1 Kompression und verlustfreiem Videoschnitt.
+ManifestType: locale
+ManifestVersion: 1.6.0

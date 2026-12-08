@@ -2,7 +2,7 @@
 <package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
   <metadata>
     <id>screencraft</id>
-    <version>0.2.4</version>
+    <version>0.2.5</version>
     <title>Screencraft</title>
     <authors>lukashold</authors>
     <owners>lukashold</owners>
@@ -12,10 +12,10 @@
     <requireLicenseAcceptance>false</requireLicenseAcceptance>
     <projectSourceUrl>https://github.com/lukashold/Screencraft</projectSourceUrl>
     <bugTrackerUrl>https://github.com/lukashold/Screencraft/issues</bugTrackerUrl>
-    <tags>screencraft screen-recorder hevc av1 ffmpeg rust bandicam capture</tags>
+    <tags>screencraft screen-recorder hevc av1 ffmpeg rust capture</tags>
     <summary>Lightweight self-contained open-source Rust screen recorder with H.265/HEVC &amp; AV1 compression</summary>
-    <description>Bandicam-inspired self-contained open-source screen recorder written in Rust featuring bundled FFmpeg (x64 &amp; ARM64), native WASAPI microphone &amp; system audio capture, H.265/HEVC, NVIDIA NVENC, and AV1 compression, simultaneous webcam Picture-in-Picture, live microphone &amp; speaker meters, interactive mouse region selection, red recording border, multi-language UI (DE/EN/FR/ES), and lossless MP4 trimming.</description>
-    <releaseNotes>https://github.com/lukashold/Screencraft/releases/tag/v0.2.4</releaseNotes>
+    <description>Modern self-contained open-source screen recorder written in Rust featuring bundled FFmpeg (x64 &amp; ARM64), native WASAPI dual System Audio &amp; Microphone capture, live webcam preview, interactive resizable region overlay, H.265/HEVC, NVIDIA NVENC, and AV1 compression, multi-language UI (DE/EN/FR/ES), and lossless MP4 trimming.</description>
+    <releaseNotes>https://github.com/lukashold/Screencraft/releases/tag/v0.2.5</releaseNotes>
   </metadata>
   <files>
     <file src="tools\**" target="tools" />
