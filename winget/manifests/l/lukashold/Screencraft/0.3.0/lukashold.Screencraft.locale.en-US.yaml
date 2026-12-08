@@ -1,0 +1,23 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+
+PackageIdentifier: lukashold.Screencraft
+PackageVersion: 0.3.0
+PackageLocale: en-US
+Publisher: lukashold
+PublisherUrl: https://github.com/lukashold
+PackageName: Screencraft
+PackageUrl: https://github.com/lukashold/Screencraft
+License: MIT
+LicenseUrl: https://github.com/lukashold/Screencraft/blob/main/README.md
+ShortDescription: Lightweight open-source Rust screen recorder with H.265/HEVC, AV1 & built-in video editor
+Description: Modern self-contained open-source screen recorder written in Rust featuring bundled FFmpeg (x64 & ARM64), native WASAPI dual System Audio + Microphone recording, live webcam preview, interactive resizable region overlay with REC/Pause/STOP header bar, hardware-probed H.265/HEVC, NVENC, and AV1 compression, WebP/PNG/JPG screenshots, and an integrated multi-track timeline video editor with waveform display, mouse-drawn censoring (blur/pixelate/blackbox), and audio mixing.
+Tags:
+  - screen-recorder
+  - rust
+  - hevc
+  - av1
+  - ffmpeg
+  - screencapture
+  - video-editor
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0
