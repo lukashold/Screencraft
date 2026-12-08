@@ -1,10 +1,10 @@
 # Screencraft
 
-Ein schlanker, schneller Open-Source Screen-Recorder in **Rust** (inspiriert von Bandicam) mit moderner **H.265 / HEVC**, **NVIDIA NVENC** und **AV1** Kompression für extrem kompakte Videodateien.
+Ein schlanker, moderner Open-Source Screen-Recorder in **Rust** mit **H.265 / HEVC**, **NVIDIA NVENC** und **AV1** Kompression für extrem kompakte Videodateien.
 
 ## Features
 
-- **Bandicam-inspiriertes Dark UI** mit `eframe` / `egui`
+- **Modernes Obsidian-Teal Dark UI** mit `eframe` / `egui`, Live-Webcam-Vorschau und interaktivem, skalierbarem Aufnahmerahmen
 - **Funktioniert sofort auf jedem PC (x64 & ARM64):**
   - **FFmpeg direkt im Windows-Installer gebündelt** (kein manuelles `winget install` mehr nötig)
   - **Statische Windows-Runtime (`+crt-static`)** – keine Visual-C++-Redistributable erforderlich
@@ -18,7 +18,7 @@ Ein schlanker, schneller Open-Source Screen-Recorder in **Rust** (inspiriert von
 - **Multi-Monitor-Erkennung** mit automatischer DPI-Skalierungs-Auflösung via `xcap`
 - **Screenshots** im Format WebP, PNG oder JPG
 - **Integrierter Datei-Browser** (`Aufnahme`, `Videos`, `Bilder`, `Audios`) mit Abspielen, Ordner öffnen, Löschen
-- **Verlustfreier Schnitt (Screencut)** per `ffmpeg -c copy` ohne erneutes Kodieren
+- **Verlustfreier Videoschnitt** per `ffmpeg -c copy` ohne erneutes Kodieren
 
 ## Installation ohne SmartScreen-Warnungen
 

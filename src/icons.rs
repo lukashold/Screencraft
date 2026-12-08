@@ -1,6 +1,20 @@
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2};
 
-/// Flaches Bandicam-Monitor-Icon (Rechteck-Rahmen + Standfuß).
+/// Eigenes Screencraft-Logo-Emblem (abgerundeter Türkis-Rahmen + Sucher + Aufnahme-Punkt).
+pub fn draw_brand_emblem(painter: &Painter, center: Pos2, accent: Color32, rec_dot: Color32) {
+    let outer = Rect::from_center_size(center, Vec2::splat(20.0));
+    painter.rect_filled(outer, CornerRadius::same(5), accent);
+    let inner = Rect::from_center_size(center, Vec2::splat(12.0));
+    painter.rect_stroke(
+        inner,
+        CornerRadius::same(2),
+        Stroke::new(1.6_f32, Color32::from_rgb(16, 20, 26)),
+        StrokeKind::Inside,
+    );
+    painter.circle_filled(center, 2.7, rec_dot);
+}
+
+/// Flaches Monitor-Icon (Rechteck-Rahmen + Standfuß).
 pub fn draw_monitor_icon(painter: &Painter, center: Pos2, color: Color32) {
     let screen = Rect::from_center_size(Pos2::new(center.x, center.y - 3.0), Vec2::new(28.0, 19.0));
     painter.rect_stroke(
@@ -249,14 +263,14 @@ pub fn draw_vertical_vu_meter(ui: &mut egui::Ui, level: f32, warm_orange: bool) 
     let lit = ((level * segments as f32).ceil() as usize).min(segments);
 
     let dim_col = if warm_orange {
-        Color32::from_rgb(84, 56, 26)
+        Color32::from_rgb(74, 52, 24)
     } else {
-        Color32::from_rgb(38, 66, 98)
+        Color32::from_rgb(20, 62, 60)
     };
     let lit_col = if warm_orange {
-        Color32::from_rgb(236, 146, 36)
+        Color32::from_rgb(245, 158, 11)
     } else {
-        Color32::from_rgb(76, 152, 245)
+        Color32::from_rgb(20, 184, 166)
     };
 
     for i in 0..segments {
