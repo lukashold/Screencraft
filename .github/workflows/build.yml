@@ -142,6 +142,7 @@ jobs:
         env:
           MSIX_IDENTITY_NAME: ${{ secrets.MSIX_IDENTITY_NAME }}
           MSIX_PUBLISHER: ${{ secrets.MSIX_PUBLISHER }}
+          MSIX_PUBLISHER_DISPLAY_NAME: ${{ secrets.MSIX_PUBLISHER_DISPLAY_NAME }}
         run: |
           $stage = "dist\msix-stage-${{ matrix.arch }}"
           New-Item -ItemType Directory -Force -Path "$stage\Assets" | Out-Null
@@ -168,14 +169,16 @@ jobs:
           New-MsixPng "assets\icon.png" "$stage\Assets\Square150x150Logo.png" 150 150
           New-MsixPng "assets\icon.png" "$stage\Assets\Wide310x150Logo.png" 310 150
 
-          $idName = if ($env:MSIX_IDENTITY_NAME) { $env:MSIX_IDENTITY_NAME } else { "lukashold.Screencraft" }
-          $pub = if ($env:MSIX_PUBLISHER) { $env:MSIX_PUBLISHER } else { "CN=lukashold" }
+          $idName = if ($env:MSIX_IDENTITY_NAME) { $env:MSIX_IDENTITY_NAME } else { "LH1.ScreencraftScreenRecorder" }
+          $pub = if ($env:MSIX_PUBLISHER) { $env:MSIX_PUBLISHER } else { "CN=9A4FB3CD-5859-46D1-B371-3156FE724E41" }
+          $pubDisplay = if ($env:MSIX_PUBLISHER_DISPLAY_NAME) { $env:MSIX_PUBLISHER_DISPLAY_NAME } else { "LH1" }
           $manifest = (Get-Content "packaging\msix\AppxManifest.xml" -Raw) `
             -replace "__MSIX_IDENTITY_NAME__", $idName `
             -replace "__MSIX_PUBLISHER__", $pub `
-            -replace "__MSIX_VERSION__", "0.3.0.0" `
+            -replace "__MSIX_PUBLISHER_DISPLAY_NAME__", $pubDisplay `
+            -replace "__MSIX_VERSION__", "1.0.3.0" `
             -replace "__MSIX_ARCH__", "${{ matrix.arch }}"
-          Set-Content -Path "$stage\AppxManifest.xml" -Value $manifest -Encoding UTF8
+          [System.IO.File]::WriteAllText("$PWD\$stage\AppxManifest.xml", $manifest, (New-Object System.Text.UTF8Encoding($false)))
 
           $makeappx = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter "makeappx.exe" |
             Where-Object { $_.FullName -like "*\x64\makeappx.exe" } |
